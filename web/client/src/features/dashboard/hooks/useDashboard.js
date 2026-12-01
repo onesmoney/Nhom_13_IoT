@@ -19,23 +19,31 @@ export function useDashboard() {
   useEffect(() => { applyTheme(theme); }, [theme]);
   const [devicesKey, setDevicesKey] = useState(0);
 
-  const { devices, loading: devicesLoading } = useDevices(devicesKey);
-  const device = selected || devices[0]?.device || '';
+  const { devices, deviceNames, updateDeviceSettings, metadataReady, loading: devicesLoading } = useDevices(devicesKey);
+  const device = selected || (!devicesLoading && devices[0]?.device) || '';
+  const current = devices.find((d) => d.device === device);
+  const isFan = current?.role === 'fan';
+  const showSensorData = metadataReady && !isFan;
   useEffect(() => {
     if (!selected && device) setSelected(device);
   }, [device, selected]);
   // Apply reads the requested days directly, preserving empty days/selections.
-  const { data, error, loading, refreshing, reload, requestRefresh } = useReadings(period, device, 30000);
+  const { data, error, loading, refreshing, reload, requestRefresh } = useReadings(
+    period, metadataReady ? device : '', 30000, isFan ? 'fan' : 'sensor',
+  );
 
-  const { status, connected } = useLiveStream((reading) => {
+  const { status, connected, deviceStatus } = useLiveStream((reading) => {
     if (!devices.some((d) => d.device === reading.device)) {
       setDevicesKey((k) => k + 1);
     }
-    if (reading.device === device) {
-      setLiveReading((previous) => newestReading(device, previous, reading));
-      if (period.mode === 'recent') requestRefresh();
+    if (metadataReady && reading.device === device && Number.isFinite(reading.fanRpm) === isFan) {
+      if (!isFan) setLiveReading((previous) => newestReading(device, previous, reading));
+      if (period.mode === 'recent') {
+        if (isFan && data?.count === 0) reload();
+        else requestRefresh();
+      }
     }
-  });
+  }, isFan ? device : '');
 
   // Khi Firebase vua tai xong lich su (hoac ket noi lai) thi nap lai danh sach thiet bi.
   const loadedAt = status?.loadedAt;
@@ -65,11 +73,10 @@ export function useDashboard() {
   const [from, to] = chartTimeDomain(points,
     data?.from ?? Date.now() - 3600 * 1000,
     data?.to ?? Date.now(), period.mode === 'dates');
-  const current = devices.find((d) => d.device === device);
   const statReading = selectStatReading(period.mode, device, data, liveReading);
   // lastSeen is only a liveness hint, never a source of sensor values.
   const liveLatest = [newestReading(device, data?.liveLatest, liveReading),
-    current ? { time: current.lastSeen } : null].filter(Boolean).sort((a, b) => b.time - a.time)[0];
+    current?.lastSeen != null ? { time: current.lastSeen } : null].filter(Boolean).sort((a, b) => b.time - a.time)[0];
 
   function toggleTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
@@ -77,9 +84,15 @@ export function useDashboard() {
     saveTheme(next);
   }
 
+  function onDeviceSettingsSaved(device, settings) {
+    updateDeviceSettings(device, settings);
+    setDevicesKey((key) => key + 1);
+  }
+
   return {
     period, setPeriod, selected, setSelected, theme, toggleTheme,
-    devices, device, data, error, loading, chartsLoading, refreshing, reload,
-    status, connected, cachedDataNotice, points, from, to, statReading, liveLatest,
+    devices, device, deviceNames, onDeviceSettingsSaved, isFan, showSensorData,
+    data, error, loading, chartsLoading, refreshing, reload,
+    status, connected, deviceStatus, cachedDataNotice, points, from, to, statReading, liveLatest,
   };
 }

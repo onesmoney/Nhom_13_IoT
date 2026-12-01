@@ -1,5 +1,5 @@
 import { initializeApp, deleteApp } from 'firebase/app';
-import { getAuth, signInAnonymously } from 'firebase/auth';
+import { getAuth, signInAnonymously, signInWithEmailAndPassword } from 'firebase/auth';
 import {
   child, get, runTransaction, getDatabase, ref, query, orderByKey,
   startAt, startAfter, endBefore, limitToFirst, limitToLast,
@@ -15,7 +15,10 @@ export function createSensorAdapter({ readSnapshot = get, transaction = runTrans
     readSnapshot,
     realtime,
     initialize: (config) => initializeApp(config),
-    authenticate: (app) => signInAnonymously(getAuth(app)),
+    authenticate: (app, credentials) => {
+      const auth = getAuth(app);
+      return credentials ? signInWithEmailAndPassword(auth, credentials.email, credentials.password) : signInAnonymously(auth);
+    },
     auth: (app) => getAuth(app),
     reference: (app, path) => ref(getDatabase(app), path),
     childReference: (parent, path) => child(parent, path),

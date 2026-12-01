@@ -33,13 +33,21 @@ function required(name) {
   return value;
 }
 
+const firebaseEmail = process.env.FIREBASE_SERVER_EMAIL;
+const firebasePassword = process.env.FIREBASE_SERVER_PASSWORD;
+if (Boolean(firebaseEmail) !== Boolean(firebasePassword)) {
+  throw new Error('Can khai bao ca FIREBASE_SERVER_EMAIL va FIREBASE_SERVER_PASSWORD.');
+}
+
 export const config = {
   port: Number(process.env.PORT) || 4000,
   debugApiToken: process.env.DEBUG_API_TOKEN || '',
+  deviceSettingsProxyToken: process.env.DEVICE_SETTINGS_PROXY_TOKEN || '',
   firebase: {
     apiKey: required('FIREBASE_API_KEY'),
     databaseURL: required('FIREBASE_DATABASE_URL'),
   },
+  firebaseCredentials: firebaseEmail ? { email: firebaseEmail, password: firebasePassword } : undefined,
   dataPath: process.env.FIREBASE_DATA_PATH || 'sensorData',
   aggregatePath: 'sensorData5m',
   compaction: {

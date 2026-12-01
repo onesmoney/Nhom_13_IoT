@@ -132,7 +132,7 @@ export default function TimePicker({ value, device, onChange }) {
     <Popover.Portal>
       <Popover.Positioner sideOffset={8} align="end" collisionPadding={12} className="z-30">
         <Popover.Popup aria-labelledby={titleId} className="sensor-time-picker max-h-[min(var(--available-height,100dvh),calc(100dvh_-_24px))] w-max max-w-[calc(100vw_-_24px)] overflow-y-auto overscroll-contain p-0">
-          <Popover.Title id={titleId} className="border-b border-kumo-line px-4 py-3 text-sm font-semibold">Chọn thời gian cảm biến</Popover.Title>
+          <Popover.Title id={titleId} className="border-b border-kumo-line px-4 py-3 text-sm font-semibold">Chọn khoảng thời gian</Popover.Title>
           {open && <CalendarSelection key={device} value={value} device={device}
             onCancel={() => setOpen(false)} onApply={(next) => { onChange(next); setOpen(false); }} />}
         </Popover.Popup>

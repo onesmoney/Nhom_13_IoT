@@ -1,11 +1,17 @@
 import { summarize, toChartPoints, METRICS } from '../domain/readings.js';
 
 // Store selection and chart/stat assembly, independent of HTTP parsing/headers.
-export async function createReadingsResponse(store, { period, device }) {
+export async function createReadingsResponse(store, { period, device, kind = 'sensor' }) {
   const { from, to, historical } = period;
+  const matchesKind = (row) => {
+    const hasFanRpm = Number.isFinite(row.fanRpm);
+    if (kind === 'fan') return hasFanRpm;
+    // A five-minute bucket can span a role change and contain both kinds of sample.
+    return !hasFanRpm || Boolean(row.aggregation && row.aggregation.metrics.fanRpm.count < row.aggregation.sourceCount);
+  };
   let rows, points;
   if (period.dates) {
-    const groups = await store.selectedHistory({ device, dates: period.dates });
+    const groups = (await store.selectedHistory({ device, dates: period.dates })).map((group) => group.filter(matchesKind));
     rows = groups.flat();
     points = [];
     // Sample each selected day separately, never average across an omitted day.
@@ -16,6 +22,7 @@ export async function createReadingsResponse(store, { period, device }) {
     }
   } else {
     rows = historical ? await store.history({ device, from, to }) : store.range ? await store.range({ device, from, to }) : store.query({ device, from, to });
+    rows = rows.filter(matchesKind);
     points = toChartPoints(rows, 400, 30000);
   }
   const partialBucketCoverage = rows.some((row) => row.aggregation &&
@@ -33,7 +40,7 @@ export async function createReadingsResponse(store, { period, device }) {
     from, to,
     count: rows.length,
     latest: recent[0] ?? null,
-    liveLatest: store.recent(device, 1)[0] ?? null,
+    liveLatest: store.recent(device, 1).find(matchesKind) ?? (!historical ? recent[0] ?? null : null),
     recent,
     stats: summarize(rows),
     dates: period.dates,

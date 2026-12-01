@@ -1,8 +1,7 @@
 import { formatAgo, formatDateTime } from '../lib/format.js';
 import { useNow } from '../../../hooks/useNow.js';
 
-// ESP32 gui moi 5s: qua nguong nay khong co ban ghi moi -> coi la offline.
-const DEVICE_TIMEOUT_MS = 30 * 1000;
+const MIN_DEVICE_TIMEOUT_MS = 30 * 1000;
 export const statusPill = 'inline-flex min-h-9 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-[5px] text-[13px] leading-5';
 const states = { ok: 'text-success', warn: 'text-warning', err: 'text-danger' };
 const dot = 'size-2 shrink-0 rounded-full bg-current';
@@ -10,7 +9,9 @@ const dot = 'size-2 shrink-0 rounded-full bg-current';
 export function DeviceState({ latest, stale = false }) {
   const now = useNow(1000);
   if (!latest) return null;
-  const online = !stale && now - latest.time < DEVICE_TIMEOUT_MS;
+  // Allow a missed sample at long intervals and leave room for network delay.
+  const timeout = Math.max(MIN_DEVICE_TIMEOUT_MS, (latest.pushIntervalSeconds ?? 0) * 2000 + 5000);
+  const online = !stale && now - latest.time < timeout;
   return (
     <span className={`${statusPill} ${online ? states.ok : states.warn}`} title={`Cập nhật lần cuối: ${formatDateTime(latest.time)}`}>
       <span className={`${dot} ${online ? 'motion-safe:animate-pulse' : ''}`} />

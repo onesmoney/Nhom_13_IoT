@@ -101,7 +101,9 @@ bool OfflineQueue::saveCheckpoint(uint64_t next, bool dropped) {
   File file = _fs.open(path, "w");
   if (!file) return false;
   const bool wrote = file.write(reinterpret_cast<const uint8_t *>(&candidate), sizeof(candidate)) == sizeof(candidate);
-  file.flush(); file.close();
+  // LittleFS commits pending writes on close. Validate the persisted bytes
+  // after reopening the file.
+  file.close();
   File check = _fs.open(path, "r"); Checkpoint verified;
   const bool ok = wrote && check && check.size() == sizeof(verified) &&
       check.read(reinterpret_cast<uint8_t *>(&verified), sizeof(verified)) == sizeof(verified) &&
@@ -137,7 +139,7 @@ bool OfflineQueue::append(CachedReading reading) {
   if (!file || file.size() != (_tail % RecordsPerSegment) * sizeof(reading)) return false;
   reading.crc = cacheCrc(&reading, offsetof(CachedReading, crc));
   const bool wrote = file.write(reinterpret_cast<const uint8_t *>(&reading), sizeof(reading)) == sizeof(reading);
-  file.flush(); file.close();
+  file.close();
   CachedReading verified;
   if (!wrote || !readAt(_tail, verified) || memcmp(&reading, &verified, sizeof(reading)) != 0) {
     // Reserve the damaged slot for recovery; do not append behind it.
@@ -156,6 +158,7 @@ bool OfflineQueue::replaceHead(uint64_t ticket, CachedReading reading) {
   File file = _fs.open(segmentPath(static_cast<uint32_t>(ticket / RecordsPerSegment)), "r+");
   if (!file || !file.seek((ticket % RecordsPerSegment) * sizeof(reading))) return false;
   const bool wrote = file.write(reinterpret_cast<const uint8_t *>(&reading), sizeof(reading)) == sizeof(reading);
-  file.flush(); file.close(); CachedReading verified;
+  file.close();
+  CachedReading verified;
   return wrote && readAt(ticket, verified) && memcmp(&reading, &verified, sizeof(reading)) == 0;
 }

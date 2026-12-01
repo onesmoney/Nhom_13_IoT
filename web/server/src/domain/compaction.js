@@ -64,6 +64,7 @@ export function buildSummary(entries, device, start) {
   const lastTime = Math.max(...sources.map(({ row }) => row.time));
   // Only metadata and aggregates are archived, never original samples.
   const value = { deviceName: device, location: sources.at(-1).row.location, timestamp: lastTime / 1000,
+    fanRpm: medians.fanRpm,
     sensors: { DHT11: { ok: metrics.temperature.count > 0 || metrics.humidity.count > 0, temperature: medians.temperature, humidity: medians.humidity },
       BH1750: { ok: metrics.lux.count > 0, lux: medians.lux }, PM: { ok: metrics.pm1_0.count > 0 || metrics.pm2_5.count > 0 || metrics.pm10.count > 0, pm1_0: medians.pm1_0, pm2_5: medians.pm2_5, pm10: medians.pm10 } }, rssi: medians.rssi,
     aggregation: { version: 1, method: 'median', bucketMinutes: 5, bucketStart: start, bucketEnd: start + BUCKET_MS,

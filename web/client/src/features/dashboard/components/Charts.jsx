@@ -233,3 +233,18 @@ export function SignalChart({ points, from, to, loading = false }) {
     </ChartCard>
   );
 }
+
+export function FanSpeedChart({ points, from, to, loading = false }) {
+  return (
+    <ChartCard title="Tốc độ quạt" subtitle="Vòng/phút (RPM)" loading={loading}>
+      <LineChart data={points} margin={{ top: 8, right: 8, bottom: 0, left: -8 }}>
+        <CartesianGrid stroke={GRID} strokeDasharray="3 3" />
+        {timeAxis(from, to)}
+        <YAxis tick={AXIS} stroke="var(--color-text-muted)" domain={[0, (max) => Math.max(1, max)]} allowDecimals={false} />
+        {tooltip({ fanRpm: 'RPM' })}
+        <Line type="linear" connectNulls={false} dataKey="fanRpm" name="Tốc độ quạt"
+          stroke="var(--color-chart-sky)" strokeWidth={2} dot={{ r: 2 }} isAnimationActive={false} />
+      </LineChart>
+    </ChartCard>
+  );
+}

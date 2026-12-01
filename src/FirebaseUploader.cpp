@@ -1,5 +1,8 @@
 #include "FirebaseUploader.h"
 #include "LogTimestamp.h"
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <LittleFS.h>
@@ -11,9 +14,177 @@
 #include "OfflineCacheConfig.h"
 
 namespace {
+constexpr uint32_t fanPushIntervalSeconds = 5;
+constexpr uint32_t remoteDustMaxAgeMs = 45000;
+constexpr uint32_t remoteDustClockSkewMs = 5000;
+constexpr uint32_t remoteDustIndexProbeMs = 5UL * 60 * 1000;
+constexpr uint32_t remoteDustErrorLogMs = 60000;
+constexpr uint32_t deviceStatusMaxAgeMs = 90000;
+constexpr uint32_t deviceStatusMinSendMs = 5000;
+constexpr uint32_t deviceStatusRetryMs = 30000;
+constexpr int remoteDustRecentMaxBytes = 24 * 1024;
+constexpr int maxSettingsResponseBytes = 1024;
+constexpr char settingsNamespace[] = "device-config";
+constexpr char settingsKey[] = "settings-v4";
+
+DeviceSettings loadCachedSettings() {
+  Preferences preferences;
+  DeviceSettings cached;
+  if (!preferences.begin(settingsNamespace, true)) return cached;
+  if (preferences.getBytesLength(settingsKey) == sizeof(cached) &&
+      preferences.getBytes(settingsKey, &cached, sizeof(cached)) == sizeof(cached) && cached.isValid()) {
+    return cached;
+  }
+
+  cached = DeviceSettings{};
+  const struct { const char *key; size_t count; } formats[] = {
+      {"settings-v3", 6}, {"settings-v2", 4}, {"settings-v1", 3}};
+  for (const auto &format : formats) {
+    uint32_t legacy[6];
+    const size_t size = format.count * sizeof(uint32_t);
+    if (preferences.getBytesLength(format.key) != size || preferences.getBytes(format.key, legacy, size) != size) continue;
+    cached.pushIntervalSeconds = legacy[0];
+    cached.rgbColor = legacy[1];
+    cached.lightThresholdLux = legacy[2];
+    if (format.count >= 4) cached.settingsCheckIntervalSeconds = legacy[3];
+    if (format.count == 6) {
+      cached.role = static_cast<DeviceSettings::Role>(legacy[4]);
+      cached.fanDutyPercent = legacy[5];
+    }
+    break;
+  }
+  return cached.isValid() ? cached : DeviceSettings{};
+}
+
+bool decodeSettings(JsonVariantConst config, DeviceSettings &settings) {
+  if (config.isNull()) return true;
+  if (!config["pushIntervalSeconds"].is<uint32_t>() ||
+      !config["lightThresholdLux"].is<uint32_t>() || !config["rgbColor"].is<const char *>()) {
+    return false;
+  }
+  settings.pushIntervalSeconds = config["pushIntervalSeconds"].as<uint32_t>();
+  settings.lightThresholdLux = config["lightThresholdLux"].as<uint32_t>();
+  const JsonVariantConst checkInterval = config["settingsCheckIntervalSeconds"];
+  if (!checkInterval.isNull()) {
+    if (!checkInterval.is<uint32_t>()) return false;
+    settings.settingsCheckIntervalSeconds = checkInterval.as<uint32_t>();
+  }
+  const char *color = config["rgbColor"].as<const char *>();
+  if (strcmp(color, "rainbow") != 0) {
+    if (strlen(color) != 7 || color[0] != '#' ||
+        strspn(color + 1, "0123456789abcdefABCDEF") != 6) return false;
+    settings.rgbColor = strtoul(color + 1, nullptr, 16);
+  }
+  const JsonVariantConst role = config["role"];
+  if (!role.isNull()) {
+    const char *value = role.as<const char *>();
+    if (!value) return false;
+    if (strcmp(value, "fan") == 0) settings.role = DeviceSettings::Role::Fan;
+    else if (strcmp(value, "sensor") != 0) return false;
+  }
+  const JsonVariantConst duty = config["fanDutyPercent"];
+  if (!duty.isNull()) {
+    if (!duty.is<uint32_t>()) return false;
+    settings.fanDutyPercent = duty.as<uint32_t>();
+  }
+  const JsonVariantConst mode = config["fanMode"];
+  if (!mode.isNull()) {
+    const char *value = mode.as<const char *>();
+    if (!value) return false;
+    if (strcmp(value, "dust") == 0) settings.fanMode = DeviceSettings::FanMode::Dust;
+    else if (strcmp(value, "manual") != 0) return false;
+  }
+  const JsonVariantConst threshold = config["fanPm25Threshold"];
+  const JsonVariantConst trial = config["fanTrialMinutes"];
+  if (!threshold.isNull()) {
+    if (!threshold.is<uint32_t>()) return false;
+    settings.fanPm25Threshold = threshold.as<uint32_t>();
+  }
+  if (!trial.isNull()) {
+    if (!trial.is<uint32_t>()) return false;
+    settings.fanTrialMinutes = trial.as<uint32_t>();
+  }
+  const JsonVariantConst source = config["fanDustSource"];
+  if (!source.isNull()) {
+    const char *value = source.as<const char *>();
+    if (!value) return false;
+    if (strcmp(value, "local") != 0) {
+      if (!DeviceSettings::isDustSourceMac(value)) return false;
+      memcpy(settings.fanDustSource, value, sizeof(settings.fanDustSource));
+    }
+  }
+  return settings.isValid();
+}
+
 uint64_t epochMillis() {
   timeval now; gettimeofday(&now, nullptr);
   return now.tv_sec > 1700000000 ? uint64_t(now.tv_sec) * 1000 + now.tv_usec / 1000 : 0;
+}
+
+const char *devicePhaseName(DeviceStatus::Phase phase) {
+  switch (phase) {
+    case DeviceStatus::Phase::Sensor: return "sensor";
+    case DeviceStatus::Phase::Settings: return "settings";
+    case DeviceStatus::Phase::Manual: return "manual";
+    case DeviceStatus::Phase::Waiting: return "waiting";
+    case DeviceStatus::Phase::Idle: return "idle";
+    case DeviceStatus::Phase::Trial: return "trial";
+    case DeviceStatus::Phase::Resting: return "resting";
+  }
+  return "settings";
+}
+
+struct DustHttpResult {
+  int status;
+  const char *failure;
+};
+
+DustHttpResult fetchDust(WiFiClientSecure &client, const String &url, bool recent, JsonDocument &document) {
+  client.stop();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setConnectTimeout(2500);
+  http.setTimeout(3000);
+  if (!http.begin(client, url)) return {0, "request_begin_failed"};
+
+  const int status = http.GET();
+  const int bytes = http.getSize();
+  const char *failure = "http_error";
+  if (status == 400 && bytes >= 0 && bytes <= 512) {
+    JsonDocument error;
+    if (!deserializeJson(error, http.getStream(), DeserializationOption::NestingLimit(2)) &&
+        strstr(error["error"] | "", "Index not defined")) failure = "missing_device_index";
+  } else if (status == 200) {
+    if (bytes > (recent ? remoteDustRecentMaxBytes : 1024) || (recent && bytes < 0)) {
+      failure = "response_size";
+    } else {
+      JsonDocument filter;
+      JsonObject row = filter["*"].to<JsonObject>();
+      row["deviceName"] = true;
+      row["timestamp"] = true;
+      row["sensors"]["PM"]["ok"] = true;
+      row["sensors"]["PM"]["pm2_5"] = true;
+      const auto error = deserializeJson(document, http.getStream(), DeserializationOption::NestingLimit(5),
+                                         DeserializationOption::Filter(filter));
+      failure = error ? error.c_str() : (!document.isNull() && !document.is<JsonObject>() ? "invalid_root" : nullptr);
+    }
+  }
+  http.end();
+  return {status, failure};
+}
+
+JsonVariantConst latestDustReading(const JsonDocument &document, const char *source) {
+  const char *latestKey = nullptr;
+  JsonVariantConst latest;
+  for (const JsonPairConst entry : document.as<JsonObjectConst>()) {
+    const char *key = entry.key().c_str();
+    if (strlen(key) != 20 || strcmp(entry.value()["deviceName"] | "", source) != 0) continue;
+    if (!latestKey || strcmp(key, latestKey) > 0) {
+      latest = entry.value();
+      latestKey = key;
+    }
+  }
+  return latest;
 }
 
 bool mountOfflineStorage() {
@@ -213,17 +384,23 @@ struct RequestTrace {
 } // namespace
 
 FirebaseUploader::FirebaseUploader(const char *apiKey, const char *databaseUrl,
-                                   const char *deviceName, const char *location,
-                                   unsigned long pushIntervalMs)
+                                   const char *deviceName, const char *location)
     : _apiKey(apiKey), _databaseUrl(databaseUrl),
       _deviceName(deviceName), _location(location),
-      _pushIntervalMs(pushIntervalMs), _hasQueued(false),
-      _lastPush(0), _okCount(0), _failCount(0),
-      _begun(false), _authed(false), _mutex(nullptr),
-      _dbClient(nullptr) {}
+      _mutex(nullptr), _lastPush(0), _okCount(0), _failCount(0),
+      _begun(false), _authed(false), _dbClient(nullptr) {}
+
+DeviceSettings FirebaseUploader::settings(bool *receivedThisBoot) {
+  portENTER_CRITICAL(&_settingsLock);
+  const DeviceSettings snapshot = _settings;
+  if (receivedThisBoot) *receivedThisBoot = _receivedSettings;
+  portEXIT_CRITICAL(&_settingsLock);
+  return snapshot;
+}
 
 void FirebaseUploader::begin() {
   if (_begun) return;
+  _settings = loadCachedSettings();
   // Tach host tu "https://host" bo phan protocol.
   String url(_databaseUrl);
   int p = url.indexOf("://");
@@ -233,9 +410,21 @@ void FirebaseUploader::begin() {
     _host = _host.substring(0, slash);
   }
 
+  _bootId = esp_random();
+  beginOfflineQueue();
+  _dbClient = new WiFiClientSecure();
+  if (_dbClient) _dbClient->setInsecure();
+  if (!_dbClient || xTaskCreatePinnedToCore(networkTask, "fb_net", 8192, this, 1, nullptr, 0) != pdPASS) {
+    Serial.println("[FIREBASE] LOI tao network worker");
+    return;
+  }
+  _begun = true;
+}
+
+void FirebaseUploader::beginOfflineQueue() {
   _mutex = xSemaphoreCreateMutex();
   if (!_mutex || !mountOfflineStorage()) {
-    Serial.println("[CACHE] LOI mount LittleFS; khong format du lieu cu. Upload chua khoi dong.");
+    Serial.println("[CACHE] LOI mount LittleFS; khong format du lieu cu. Chi dong bo cau hinh.");
     return;
   }
   // Credit existing journal bytes when calculating capacity after a reboot.
@@ -251,24 +440,21 @@ void FirebaseUploader::begin() {
   const size_t spare = free > OFFLINE_CACHE_FS_RESERVE ? free - OFFLINE_CACHE_FS_RESERVE : 0;
   // Half the spare space leaves room for LittleFS block/metadata amplification.
   const size_t budget = std::min(OFFLINE_CACHE_MAX_BYTES, existing + spare / 2);
-  const size_t requested = (uint64_t(OFFLINE_CACHE_MINUTES) * 60000 + _pushIntervalMs - 1) / _pushIntervalMs;
+  // Reserve for the fastest allowed cadence so a live settings change needs no
+  // journal resize and cannot evict existing records.
+  const size_t requested = (OFFLINE_CACHE_MINUTES * 60 + DeviceSettings::MinPushIntervalSeconds - 1) /
+      DeviceSettings::MinPushIntervalSeconds;
   const size_t capacity = std::min(requested, budget / sizeof(CachedReading));
   _queue = new OfflineQueue(LittleFS);
   if (!_queue || !_queue->begin(capacity)) {
+    delete _queue;
+    _queue = nullptr;
     Serial.println("[CACHE] LOI mo journal/dung luong; du lieu cu duoc giu lai.");
     return;
   }
-  _bootId = esp_random();
-  _dbClient = new WiFiClientSecure();
-  if (_dbClient) _dbClient->setInsecure();
-  if (!_dbClient || xTaskCreatePinnedToCore(networkTask, "fb_net", 8192, this, 1, nullptr, 0) != pdPASS) {
-    Serial.println("[CACHE] LOI tao network worker");
-    return;
-  }
-  _begun = true;
   Serial.printf("[CACHE] LittleFS free=%u capacity=%u records recovered=%u X_seconds=%lu dropped=%lu\n",
                 unsigned(free), unsigned(capacity), unsigned(_queue->count()),
-                static_cast<unsigned long>(capacity * _pushIntervalMs / 1000),
+                static_cast<unsigned long>(capacity * settings().pushIntervalSeconds),
                 static_cast<unsigned long>(_queue->dropped()));
 }
 
@@ -277,20 +463,36 @@ void FirebaseUploader::begin() {
 void FirebaseUploader::handle(bool hasDht, float temperature, float humidity,
                               bool hasLux, float lux, bool hasPm,
                               uint16_t pm1_0, uint16_t pm2_5, uint16_t pm10,
-                              int rssi, bool dhtStale) {
-  if (!_begun) return;
+                              bool dhtStale) {
+  if (!_begun || !_queue) return;
+  const DeviceSettings current = settings();
+  if (current.role != DeviceSettings::Role::Sensor) return;
+  CachedReading reading;
+  reading.temperature = temperature; reading.humidity = humidity; reading.lux = lux;
+  reading.pm1_0 = pm1_0; reading.pm2_5 = pm2_5; reading.pm10 = pm10;
+  reading.flags = (hasDht ? CachedReading::Dht : 0) | (hasDht && dhtStale ? CachedReading::DhtStale : 0) |
+      (hasLux ? CachedReading::Lux : 0) | (hasPm ? CachedReading::Pm : 0);
+  cacheReading(reading, current.pushIntervalSeconds);
+}
+
+void FirebaseUploader::handleFan(int32_t rpm) {
+  if (!_begun || !_queue || rpm < 0 || settings().role != DeviceSettings::Role::Fan) return;
+  CachedReading reading;
+  reading.setFanRpm(static_cast<uint32_t>(rpm));
+  cacheReading(reading, fanPushIntervalSeconds);
+}
+
+void FirebaseUploader::cacheReading(CachedReading reading, uint32_t intervalSeconds) {
   const uint32_t now = millis();
-  if (_hasQueued && now - _lastPush < _pushIntervalMs) return;
-  SensorReading reading;
+  if (intervalSeconds == _lastSampleIntervalSeconds && reading.hasFan() == _lastSampleWasFan &&
+      now - _lastPush < intervalSeconds * 1000UL) return;
   reading.epochMs = epochMillis();
   reading.uptimeMs = esp_timer_get_time() / 1000;
   reading.bootId = _bootId;
-  reading.temperature = temperature; reading.humidity = humidity; reading.lux = lux;
-  reading.pm1_0 = pm1_0; reading.pm2_5 = pm2_5; reading.pm10 = pm10;
-  const bool wifi = WiFi.status() == WL_CONNECTED;
-  reading.flags = (hasDht ? CachedReading::Dht : 0) | (hasDht && dhtStale ? CachedReading::DhtStale : 0) |
-      (hasLux ? CachedReading::Lux : 0) | (hasPm ? CachedReading::Pm : 0) | (wifi ? CachedReading::Wifi : 0);
-  reading.rssi = wifi ? std::max(-127, std::min(0, rssi)) : 0;
+  if (WiFi.status() == WL_CONNECTED) {
+    reading.flags |= CachedReading::Wifi;
+    reading.rssi = std::max(-127, std::min(0, static_cast<int>(WiFi.RSSI())));
+  }
   cacheTimePrefix(reading.key, reading.epochMs);
   static const char alphabet[] = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
   for (unsigned i = 8; i < sizeof(reading.key); ++i) reading.key[i] = alphabet[esp_random() & 63];
@@ -299,7 +501,9 @@ void FirebaseUploader::handle(bool hasDht, float temperature, float humidity,
   const bool stored = _queue->append(reading);
   const uint32_t dropped = _queue->dropped();
   xSemaphoreGive(_mutex);
-  _hasQueued = true; _lastPush = now;
+  _lastSampleIntervalSeconds = intervalSeconds;
+  _lastSampleWasFan = reading.hasFan();
+  _lastPush = now;
   if (!stored) {
     ++_cacheWriteFailures;
     Serial.printf("[CACHE] write_failed=%lu sample_not_persisted=1\n", static_cast<unsigned long>(_cacheWriteFailures));
@@ -338,7 +542,7 @@ void FirebaseUploader::logSummary() {
   const String authAge = _authStats.hasSuccess
       ? String(FirebaseDiagnostics::elapsed(now, _authStats.lastSuccess)) : String("never");
   size_t queued = 0; uint32_t dropped = 0;
-  if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+  if (_queue && xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
     queued = _queue->count(); dropped = _queue->dropped(); xSemaphoreGive(_mutex);
   }
   Serial.printf("%s [SUMMARY] Firebase patch_ok=%lu patch_fail=%lu patch_streak=%lu "
@@ -352,24 +556,60 @@ void FirebaseUploader::logSummary() {
 }
 
 void FirebaseUploader::networkLoop() {
-  SensorReading snap;
+  CachedReading snap;
   uint32_t retryMs = 1000;
+  uint32_t retryStartedAt = 0;
+  uint32_t retryDelayMs = 0;
+  FirebaseDiagnostics::Interval settingsPoll;
+  FirebaseDiagnostics::Interval dustPoll;
   for (;;) {
     logSummary();
-    if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(250)); continue; }
+    if (WiFi.status() != WL_CONNECTED) {
+      settingsPoll.seen = false;
+      dustPoll.seen = false;
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+    if (_authed && millis() - _authenticatedAt >= 55UL * 60 * 1000) {
+      _authReason = "token_age";
+      _authed = false;
+    }
+    if (!_authed) {
+      _dbClient->stop(); // Do not retain a DB TLS session during auth TLS allocation.
+      signInAnonymously();
+      if (!_authed) { vTaskDelay(pdMS_TO_TICKS(10000)); continue; }
+      _authenticatedAt = millis();
+    }
+    if (settingsPoll.due(millis(), settings().settingsCheckIntervalSeconds * 1000UL, true)) {
+      syncSettings();
+      settingsPoll.last = millis();
+    }
+    const DeviceSettings current = settings();
+    const bool remoteDust = current.role == DeviceSettings::Role::Fan && current.fanMode == DeviceSettings::FanMode::Dust &&
+        current.fanDustSource[0] && strcmp(current.fanDustSource, _deviceName.c_str()) != 0;
+    if (!remoteDust) {
+      dustPoll.seen = false;
+      _dustErrorLog.seen = false;
+      _dustReadStats.streak = 0;
+    } else if (dustPoll.due(millis(), RemoteDustPollMs, true)) {
+      syncRemoteDust(current.fanDustSource);
+      dustPoll.last = millis();
+    }
+    syncDeviceStatus();
+    if (retryDelayMs && millis() - retryStartedAt < retryDelayMs) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+    retryDelayMs = 0;
+
     uint64_t ticket = 0;
     bool available = false;
-    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    if (_queue && xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       available = _queue->peek(snap, ticket);
       xSemaphoreGive(_mutex);
     }
     if (!available) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
 
-    if (!_authed) {
-      _dbClient->stop(); // Do not retain a DB TLS session during auth TLS allocation.
-      signInAnonymously();
-      if (!_authed) { vTaskDelay(pdMS_TO_TICKS(10000)); continue; }
-    }
     const uint64_t nowEpoch = epochMillis();
     // Wait for the first NTP sync before finalizing keys of unclocked samples.
     if (!snap.epochMs && memcmp(snap.key, "--------", 8) == 0) {
@@ -395,29 +635,34 @@ void FirebaseUploader::networkLoop() {
     String json = "{";
     json += "\"deviceName\":\"" + jsonEscape(_deviceName.c_str()) + "\"";
     json += ",\"location\":\"" + jsonEscape(_location) + "\"";
-    json += ",\"sensors\":{";
-    json += "\"DHT11\":{";
-    // JSON null (khong phai 0/chuoi rong); RTDB co the bo leaf null khi luu.
-    json += "\"temperature\":" + (snap.hasDht() ? String(snap.temperature, 1) : String("null"));
-    json += ",\"humidity\":" + (snap.hasDht() ? String(snap.humidity, 1) : String("null"));
-    json += ",\"ok\":" + String(snap.hasDht() ? "true" : "false");
-    json += ",\"stale\":" + String(snap.dhtStale() ? "true" : "false");
-    json += "}";
-    json += ",\"BH1750\":{";
-    json += "\"lux\":" + (snap.hasLux() ? String(snap.lux, 1) : String("null"));
-    json += ",\"ok\":" + String(snap.hasLux() ? "true" : "false");
-    json += "}";
-    // Key Firebase khong duoc chua dau ".", nen dung pm2_5 thay vi PM2.5
-    json += ",\"PM\":{";
-    json += "\"pm1_0\":" + (snap.hasPm() ? String(snap.pm1_0) : String("null"));
-    json += ",\"pm2_5\":" + (snap.hasPm() ? String(snap.pm2_5) : String("null"));
-    json += ",\"pm10\":" + (snap.hasPm() ? String(snap.pm10) : String("null"));
-    json += ",\"ok\":" + String(snap.hasPm() ? "true" : "false");
-    json += "}";
-    json += "}";
+    if (snap.hasFan()) {
+      json += ",\"fanRpm\":" + String(snap.fanRpm());
+    } else {
+      json += ",\"sensors\":{";
+      json += "\"DHT11\":{";
+      // JSON null (khong phai 0/chuoi rong); RTDB co the bo leaf null khi luu.
+      json += "\"temperature\":" + (snap.hasDht() ? String(snap.temperature, 1) : String("null"));
+      json += ",\"humidity\":" + (snap.hasDht() ? String(snap.humidity, 1) : String("null"));
+      json += ",\"ok\":" + String(snap.hasDht() ? "true" : "false");
+      json += ",\"stale\":" + String(snap.dhtStale() ? "true" : "false");
+      json += "}";
+      json += ",\"BH1750\":{";
+      json += "\"lux\":" + (snap.hasLux() ? String(snap.lux, 1) : String("null"));
+      json += ",\"ok\":" + String(snap.hasLux() ? "true" : "false");
+      json += "}";
+      // Key Firebase khong duoc chua dau ".", nen dung pm2_5 thay vi PM2.5
+      json += ",\"PM\":{";
+      json += "\"pm1_0\":" + (snap.hasPm() ? String(snap.pm1_0) : String("null"));
+      json += ",\"pm2_5\":" + (snap.hasPm() ? String(snap.pm2_5) : String("null"));
+      json += ",\"pm10\":" + (snap.hasPm() ? String(snap.pm10) : String("null"));
+      json += ",\"ok\":" + String(snap.hasPm() ? "true" : "false");
+      json += "}";
+      json += "}";
+    }
     json += ",\"rssi\":" + (snap.flags & CachedReading::Wifi ? String(int(snap.rssi)) : String("null"));
     json += ",\"timestamp\":" + String(ts);
     json += ",\"timeQuality\":\"" + String(snap.epochMs ? "device" : "unknown") + "\"";
+    if (!replay) json += ",\"pushIntervalSeconds\":" + String(snap.hasFan() ? fanPushIntervalSeconds : settings().pushIntervalSeconds);
     json += "}";
 
     char key[21]; memcpy(key, snap.key, 20); key[20] = 0;
@@ -453,9 +698,226 @@ void FirebaseUploader::networkLoop() {
         _authReason = code == 401 ? "http_401" : "http_403";
         _idToken = ""; _authed = false;
       }
-      // Backoff applies only to the network task; sampling/persistence continues.
-      vTaskDelay(pdMS_TO_TICKS(retryMs + esp_random() % 500));
+      // Keep settings checks running while the upload waits to retry.
+      retryStartedAt = millis();
+      retryDelayMs = retryMs + esp_random() % 500;
       retryMs = std::min(uint32_t(30000), retryMs * 2);
+    }
+  }
+}
+
+void FirebaseUploader::syncSettings() {
+  _dbClient->stop();
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setConnectTimeout(2500);
+  http.setTimeout(3000);
+  const String base = "https://" + _host + "/deviceSettings/" + _deviceName;
+  const String suffix = ".json?auth=" + _idToken;
+  if (!http.begin(*_dbClient, base + suffix)) return;
+
+  bool previouslyReceived = false;
+  const DeviceSettings current = settings(&previouslyReceived);
+  if (!previouslyReceived) Serial.println("[SETTINGS] Dang doc cau hinh thiet bi khi khoi dong.");
+  const int status = http.GET();
+  const int bodyBytes = http.getSize();
+  JsonDocument document;
+  const char *failure = nullptr;
+  if (status != 200) {
+    failure = "http_error";
+  } else if (bodyBytes > maxSettingsResponseBytes) {
+    failure = "response_too_large";
+  } else {
+    const auto jsonError = deserializeJson(document, http.getStream(), DeserializationOption::NestingLimit(3));
+    if (jsonError) failure = jsonError.c_str();
+    else if (!document.isNull() && !document.is<JsonObject>()) failure = "invalid_root";
+  }
+  http.end();
+  if (failure) {
+    Serial.printf("[SETTINGS] Khong doc duoc cau hinh Firebase (HTTP %d, bytes=%d, reason=%s).\n",
+                  status, bodyBytes, failure);
+    return;
+  }
+
+  DeviceSettings next;
+  if (!decodeSettings(document["config"], next)) {
+    Serial.println("[SETTINGS] Cau hinh Firebase khong hop le.");
+  } else {
+    const bool changed = !(next == current);
+    bool saved = true;
+    if (changed) {
+      Preferences preferences;
+      saved = preferences.begin(settingsNamespace) &&
+          preferences.putBytes(settingsKey, &next, sizeof(next)) == sizeof(next);
+    }
+    if (saved && (changed || !previouslyReceived)) {
+      portENTER_CRITICAL(&_settingsLock);
+      _settings = next;
+      _receivedSettings = true;
+      portEXIT_CRITICAL(&_settingsLock);
+      const auto check = static_cast<unsigned long>(next.settingsCheckIntervalSeconds);
+      if (next.role == DeviceSettings::Role::Sensor) {
+        Serial.printf("[SETTINGS] Vai tro=sensor; kiem tra moi %lu giay.\n", check);
+      } else if (next.fanMode == DeviceSettings::FanMode::Dust) {
+        Serial.printf("[SETTINGS] Vai tro=fan; che do=PM2.5; nguong=%lu ug/m3; thu=%lu phut; kiem tra moi %lu giay.\n",
+                      static_cast<unsigned long>(next.fanPm25Threshold), static_cast<unsigned long>(next.fanTrialMinutes), check);
+      } else {
+        Serial.printf("[SETTINGS] Vai tro=fan; che do=chinh tay; PWM=%lu%%; kiem tra moi %lu giay.\n",
+                      static_cast<unsigned long>(next.fanDutyPercent), check);
+      }
+    } else if (!saved) {
+      Serial.println("[SETTINGS] Loi luu cau hinh vao NVS, se thu lai.");
+    }
+  }
+
+  if (!document["registered"].as<bool>() &&
+      http.begin(*_dbClient, base + "/registered" + suffix + "&print=silent")) {
+    http.addHeader("Content-Type", "application/json");
+    const int registered = http.PUT("true");
+    http.end();
+    if (registered < 200 || registered >= 300) {
+      Serial.printf("[SETTINGS] Khong dang ky duoc thiet bi (HTTP %d).\n", registered);
+    }
+  }
+}
+
+bool FirebaseUploader::readRemoteDust(const char *source, uint16_t &pm25, uint32_t &sampleStamp) {
+  portENTER_CRITICAL(&_settingsLock);
+  const RemoteDust sample = _remoteDust;
+  portEXIT_CRITICAL(&_settingsLock);
+  if (!sample.timestamp || strcmp(source, sample.source) != 0 ||
+      millis() - sample.receivedAt >= remoteDustMaxAgeMs - sample.ageWhenReceived) return false;
+  pm25 = sample.pm25;
+  sampleStamp = sample.timestamp;
+  return true;
+}
+
+void FirebaseUploader::reportDeviceStatus(const DeviceStatus &status, uint32_t sampledAt) {
+  if (!_begun) return;
+  portENTER_CRITICAL(&_statusLock);
+  _deviceStatus = status;
+  _statusSampledAt = sampledAt;
+  ++_statusRevision;
+  portEXIT_CRITICAL(&_statusLock);
+}
+
+void FirebaseUploader::syncDeviceStatus() {
+  if (millis() - _statusAttemptedAt < _statusRetryMs) return;
+  portENTER_CRITICAL(&_statusLock);
+  const uint32_t revision = _statusRevision;
+  const uint32_t sampledAt = _statusSampledAt;
+  const DeviceStatus status = _deviceStatus;
+  portEXIT_CRITICAL(&_statusLock);
+  if (revision == _statusSentRevision) return;
+  const uint32_t age = millis() - sampledAt;
+  if (age > deviceStatusMaxAgeMs) return; // Latest-state telemetry never replays old snapshots.
+
+  JsonDocument document;
+  document["role"] = status.fan ? "fan" : "sensor";
+  document["phase"] = devicePhaseName(status.phase);
+  document["wifiConnected"] = status.wifiConnected;
+  document["firebaseAuthenticated"] = status.firebaseAuthenticated;
+  document["settingsCheckSeconds"] = status.settingsCheckSeconds;
+  document["sampleIntervalSeconds"] = status.sampleIntervalSeconds;
+  document["updatedAt"][".sv"] = "timestamp";
+  if (status.hasPm25) document["pm25"] = status.pm25;
+  if (status.fan) {
+    document["pwmReady"] = status.pwmReady;
+    document["pwmPercent"] = status.pwmPercent;
+    document["pm25Threshold"] = status.pm25Threshold;
+    document["rotatingAtStop"] = status.rotatingAtStop;
+    if (status.rpm >= 0) document["rpm"] = status.rpm;
+  }
+  if (status.phase == DeviceStatus::Phase::Trial || status.phase == DeviceStatus::Phase::Resting) {
+    const uint32_t remainingMs = status.remainingSeconds * 1000;
+    document["remainingMs"] = age < remainingMs ? remainingMs - age : 0;
+  }
+  String body;
+  serializeJson(document, body);
+  const int code = httpRequest(*_dbClient, _host.c_str(), "PUT",
+      "/deviceStatus/" + _deviceName + ".json?auth=" + _idToken + "&print=silent", body, nullptr);
+  _statusAttemptedAt = millis();
+  if (code >= 200 && code < 300) {
+    _statusSentRevision = revision;
+    _statusRetryMs = deviceStatusMinSendMs;
+    _statusErrorLog.seen = false;
+  } else {
+    _dbClient->stop();
+    _statusRetryMs = deviceStatusRetryMs;
+    if (_statusErrorLog.due(_statusAttemptedAt, 60000, true)) {
+      Serial.printf("%s [STATUS] Firebase khong nhan trang thai (HTTP %d), se thu lai.\n", LogTimestamp().c_str(), code);
+    }
+  }
+}
+
+void FirebaseUploader::syncRemoteDust(const char *source) {
+  const uint64_t epoch = epochMillis();
+  const uint32_t uptime = millis();
+  const String base = "https://" + _host + "/sensorData.json?";
+  const String auth = "&auth=" + _idToken;
+  JsonDocument document;
+  DustHttpResult result{0, "clock_pending"};
+  bool switchedToRecent = false;
+  if (epoch && (!_dustIndexMissing || uptime - _lastDustIndexProbe >= remoteDustIndexProbeMs)) {
+    _lastDustIndexProbe = uptime;
+    result = fetchDust(*_dbClient, base + "orderBy=%22deviceName%22&equalTo=%22" + source +
+                       "%22&limitToLast=1" + auth, false, document);
+    if (result.failure && strcmp(result.failure, "missing_device_index") == 0) {
+      switchedToRecent = !_dustIndexMissing;
+      if (switchedToRecent) Serial.println("[FAN-AUTO] Firebase thieu chi muc deviceName; thu doc qua khoa thoi gian.");
+      _dustIndexMissing = true;
+    } else if (!result.failure && _dustIndexMissing) {
+      _dustIndexMissing = false;
+      Serial.println("[FAN-AUTO] Da tim thay chi muc deviceName; da khoi phuc truy van theo thiet bi.");
+    }
+  }
+  if (epoch && _dustIndexMissing) {
+    char firstKey[9] = {};
+    char lastKey[10] = {};
+    cacheTimePrefix(firstKey, epoch - remoteDustMaxAgeMs);
+    cacheTimePrefix(lastKey, epoch + remoteDustClockSkewMs);
+    lastKey[8] = '~'; // After all push IDs in the last millisecond, before metadata keys.
+    result = fetchDust(*_dbClient, base + "orderBy=%22%24key%22&startAt=%22" + firstKey +
+                       "%22&endAt=%22" + lastKey + "%22&limitToLast=48" + auth, true, document);
+  }
+
+  const char *failure = result.failure;
+  if (!failure) {
+    RemoteDust sample;
+    const JsonVariantConst reading = latestDustReading(document, source);
+    const JsonVariantConst pm = reading["sensors"]["PM"];
+    const JsonVariantConst recordedAt = reading["timestamp"];
+    const uint32_t timestamp = recordedAt.is<uint32_t>() ? recordedAt.as<uint32_t>() : 0;
+    const uint64_t sampleTime = uint64_t(timestamp) * 1000;
+    const uint64_t now = epochMillis();
+    if (timestamp > 1700000000 && now && sampleTime <= now + remoteDustClockSkewMs && now < sampleTime + remoteDustMaxAgeMs &&
+        pm["ok"].is<bool>() && pm["ok"].as<bool>() && pm["pm2_5"].is<uint16_t>()) {
+      memcpy(sample.source, source, sizeof(sample.source));
+      sample.timestamp = timestamp;
+      sample.receivedAt = millis();
+      sample.ageWhenReceived = now > sampleTime ? now - sampleTime : 0;
+      sample.pm25 = pm["pm2_5"].as<uint16_t>();
+    }
+    portENTER_CRITICAL(&_settingsLock);
+    _remoteDust = sample;
+    portEXIT_CRITICAL(&_settingsLock);
+    if (!sample.timestamp) failure = reading.isNull() ? "source_not_found" : "invalid_or_stale_sample";
+  } // A failed request leaves the previous measurement available until it expires.
+
+  const uint32_t now = millis();
+  const auto recovery = _dustReadStats.record(!failure, now);
+  if (failure) {
+    if (_dustErrorLog.due(now, remoteDustErrorLogMs, true)) {
+      Serial.printf("[FAN-AUTO] Chua co PM2.5 tu Firebase (HTTP %d, reason=%s, %lu lan); thu lai sau %lu giay.\n",
+                    result.status, failure, static_cast<unsigned long>(_dustReadStats.streak),
+                    static_cast<unsigned long>(RemoteDustPollMs / 1000));
+    }
+  } else {
+    _dustErrorLog.seen = false;
+    if (recovery.failures) {
+      Serial.printf("[FAN-AUTO] Da doc lai PM2.5 sau %lu lan thu.\n", static_cast<unsigned long>(recovery.failures));
+    } else if (switchedToRecent) {
+      Serial.println("[FAN-AUTO] Da doc duoc PM2.5 qua khoa thoi gian.");
     }
   }
 }

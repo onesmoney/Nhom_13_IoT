@@ -1,4 +1,4 @@
-const CHART_METRICS = ['temperature', 'humidity', 'lux', 'pm1_0', 'pm2_5', 'pm10', 'rssi'];
+const CHART_METRICS = ['temperature', 'humidity', 'lux', 'pm1_0', 'pm2_5', 'pm10', 'fanRpm', 'rssi'];
 
 export function chartTimeDomain(points, from, to, fitData = false) {
   // Live charts keep their rolling window; history fits the measurements that

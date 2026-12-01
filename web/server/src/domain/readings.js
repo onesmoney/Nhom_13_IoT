@@ -1,3 +1,5 @@
+import { isPushInterval } from '../../../shared/deviceSettings.mjs';
+
 // Chuyen doi ban ghi tho trong /sensorData thanh dang phang cho bieu do.
 
 const PUSH_CHARS =
@@ -37,6 +39,7 @@ export function normalizeReading(key, raw) {
   const dht = sensors.DHT11 ?? {};
   const bh = sensors.BH1750 ?? {};
   const pm = sensors.PM ?? {};
+  const fanRpm = num(raw.fanRpm);
 
   // timestamp = 0 khi ESP32 chua dong bo NTP -> lay gio tu push ID.
   const ts = num(raw.timestamp);
@@ -54,7 +57,9 @@ export function normalizeReading(key, raw) {
     pm1_0: pm.ok ? num(pm.pm1_0) : null,
     pm2_5: pm.ok ? num(pm.pm2_5) : null,
     pm10: pm.ok ? num(pm.pm10) : null,
+    fanRpm: fanRpm !== null && fanRpm >= 0 ? fanRpm : null,
     rssi: num(raw.rssi),
+    ...(isPushInterval(raw.pushIntervalSeconds) ? { pushIntervalSeconds: raw.pushIntervalSeconds } : {}),
     ...(aggregation ? { aggregation } : {}),
   };
 }
@@ -66,6 +71,7 @@ export const METRICS = [
   'pm1_0',
   'pm2_5',
   'pm10',
+  'fanRpm',
   'rssi',
 ];
 
@@ -89,6 +95,10 @@ function normalizeAggregation(value, time) {
   const metrics = {};
   for (const m of METRICS) {
     const entry = value.metrics[m];
+    if (m === 'fanRpm' && entry === undefined) {
+      metrics[m] = { count: 0, sum: 0, min: null, max: null };
+      continue;
+    }
     if (!object(entry)) return null;
     const { count, sum, min, max } = entry;
     if (!Number.isSafeInteger(count) || count < 0 || count > sourceCount || num(sum) === null) return null;
@@ -149,15 +159,18 @@ export function toChartPoints(points, maxPoints, minGapMs) {
   // rows cover the whole bucket, not just the retained original timestamp.
   let coverageEnd = -Infinity;
   let coverageAggregate = false;
+  let coverageInterval = 0;
   const covered = points.map((p, i) => {
     const start = p.aggregation?.bucketStart ?? p.time;
     const end = p.aggregation?.bucketEnd ?? p.time;
     const aggregate = Boolean(p.aggregation);
-    const threshold = aggregate || coverageAggregate ? minGapMs : gapMs;
+    const threshold = aggregate || coverageAggregate ? minGapMs
+      : Math.max(gapMs, Math.max(coverageInterval, p.pushIntervalSeconds ?? 0) * 1500);
     const breakBefore = i > 0 && start - coverageEnd > threshold;
     if (breakBefore || end > coverageEnd) {
       coverageEnd = end;
       coverageAggregate = aggregate;
+      coverageInterval = p.pushIntervalSeconds ?? 0;
     } else if (end === coverageEnd) {
       coverageAggregate ||= aggregate;
     }

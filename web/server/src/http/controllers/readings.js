@@ -83,6 +83,8 @@ export function parsePeriod(params, now = Date.now()) {
 export function readingsHandler(store) {
   return async (req, res) => {
     let period;
+    const kind = req.query.kind ?? 'sensor';
+    if (kind !== 'sensor' && kind !== 'fan') return res.status(400).json({ error: 'Loại dữ liệu không hợp lệ' });
     try {
       period = parsePeriod(req.query);
     } catch (err) {
@@ -90,7 +92,7 @@ export function readingsHandler(store) {
     }
     const device = req.query.device || undefined;
     try {
-      const body = await createReadingsResponse(store, { period, device });
+      const body = await createReadingsResponse(store, { period, device, kind });
       if (!period.historical) res.set?.('X-Data-Source', body.dataSource);
       res.set?.('Cache-Control', 'no-store');
       res.json(body);

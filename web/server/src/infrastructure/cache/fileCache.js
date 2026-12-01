@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { METRICS, normalizeReading } from '../../domain/readings.js';
+import { isPushInterval } from '../../../../shared/deviceSettings.mjs';
 
 export const CACHE_VERSION = 1;
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
@@ -21,9 +22,15 @@ export function hydrateReading(value) {
       typeof value.device !== 'string' || typeof value.location !== 'string') throw new Error('Invalid cached reading');
   const row = { id: value.id, device: value.device, location: value.location, time: value.time };
   for (const metric of METRICS) {
+    if (metric === 'fanRpm' && value.fanRpm === undefined) {
+      row.fanRpm = null;
+      continue;
+    }
     if (value[metric] !== null && !Number.isFinite(value[metric])) throw new Error('Invalid cached metric');
+    if (metric === 'fanRpm' && value.fanRpm < 0) throw new Error('Invalid cached fan speed');
     row[metric] = value[metric];
   }
+  if (isPushInterval(value.pushIntervalSeconds)) row.pushIntervalSeconds = value.pushIntervalSeconds;
   if (value.aggregation !== undefined) {
     // Reuse the bounded metadata validator; sensor values themselves stay untouched.
     const aggregate = normalizeReading(row.id, { timestamp: row.time / 1000, aggregation: value.aggregation }).aggregation;

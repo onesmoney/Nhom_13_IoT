@@ -1,0 +1,77 @@
+{
+  "rules": {
+    "deviceStatus": {
+      ".read": "auth != null && auth.uid === 'REPLACE_WITH_SERVER_UID'",
+      "$mac": {
+        ".write": "auth != null && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) && newData.exists() && root.child('deviceSettings').child($mac).child('registered').val() === true",
+        ".validate": "newData.hasChildren(['role', 'phase', 'updatedAt', 'wifiConnected', 'firebaseAuthenticated', 'settingsCheckSeconds', 'sampleIntervalSeconds']) && (newData.child('role').val() !== 'fan' || newData.hasChildren(['pwmReady', 'pwmPercent', 'pm25Threshold', 'rotatingAtStop'])) && ((newData.child('phase').val() !== 'trial' && newData.child('phase').val() !== 'resting') || newData.hasChild('remainingMs'))",
+        "role": { ".validate": "newData.val() === 'sensor' || newData.val() === 'fan'" },
+        "phase": { ".validate": "newData.isString() && newData.val().matches(/^(sensor|settings|manual|waiting|idle|trial|resting)$/)" },
+        "updatedAt": { ".validate": "newData.isNumber() && newData.val() <= now && newData.val() >= now - 10000" },
+        "wifiConnected": { ".validate": "newData.isBoolean()" },
+        "firebaseAuthenticated": { ".validate": "newData.isBoolean()" },
+        "pwmReady": { ".validate": "newData.isBoolean()" },
+        "rotatingAtStop": { ".validate": "newData.isBoolean()" },
+        "pwmPercent": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 100" },
+        "rpm": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 100000" },
+        "pm25": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 65535" },
+        "pm25Threshold": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && (newData.val() === 0 || (newData.val() >= 5 && newData.val() <= 250))" },
+        "sampleIntervalSeconds": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 3600" },
+        "settingsCheckSeconds": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 5 && newData.val() <= 300" },
+        "remainingMs": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 3600000" },
+        "$other": { ".validate": false }
+      }
+    },
+    "deviceSettings": {
+      ".read": "auth != null && auth.uid === 'REPLACE_WITH_SERVER_UID'",
+      "displayNames": {
+        "$mac": {
+          ".write": "auth != null && auth.uid === 'REPLACE_WITH_SERVER_UID' && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/)",
+          ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 60"
+        }
+      },
+      "$mac": {
+        ".read": "auth != null && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/)",
+        "registered": {
+          ".write": "auth != null && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) && newData.val() === true"
+        },
+        "config": {
+          ".write": "auth != null && auth.uid === 'REPLACE_WITH_SERVER_UID' && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) && newData.exists()",
+          ".validate": "newData.hasChildren(['pushIntervalSeconds', 'rgbColor', 'lightThresholdLux'])",
+          "pushIntervalSeconds": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 1 && newData.val() <= 3600"
+          },
+          "settingsCheckIntervalSeconds": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 5 && newData.val() <= 300"
+          },
+          "rgbColor": {
+            ".validate": "newData.isString() && (newData.val() === 'rainbow' || newData.val().matches(/^#[0-9a-fA-F]{6}$/))"
+          },
+          "lightThresholdLux": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 65535"
+          },
+          "role": {
+            ".validate": "newData.val() === 'sensor' || newData.val() === 'fan'"
+          },
+          "fanDutyPercent": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 100"
+          },
+          "fanMode": {
+            ".validate": "newData.val() === 'manual' || newData.val() === 'dust'"
+          },
+          "fanDustSource": {
+            ".validate": "newData.isString() && (newData.val() === 'local' || newData.val().matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/))"
+          },
+          "fanPm25Threshold": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 5 && newData.val() <= 250"
+          },
+          "fanTrialMinutes": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 1 && newData.val() <= 60"
+          },
+          "$other": { ".validate": false }
+        },
+        "$other": { ".validate": false }
+      }
+    }
+  }
+}

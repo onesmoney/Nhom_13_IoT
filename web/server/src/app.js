@@ -8,9 +8,9 @@ const defaultClientDist = fileURLToPath(new URL('../../client/dist', import.meta
 
 // Composition supplies the store and diagnostic service. No configuration load,
 // Firebase initialization, worker startup, signal handlers or listening here.
-export function createApp({ store, config = {}, debugCounts, clientDist = defaultClientDist }) {
+export function createApp({ store, config = {}, debugCounts, deviceSettings, watchDeviceStatus, clientDist = defaultClientDist }) {
   const app = express();
-  registerRoutes(app, { store, config, debugCounts });
+  registerRoutes(app, { store, config, debugCounts, deviceSettings, watchDeviceStatus });
 
   // null disables static serving; resolve injected paths before sendFile uses them.
   if (clientDist && existsSync(clientDist)) {

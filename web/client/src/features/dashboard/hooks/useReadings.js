@@ -4,12 +4,13 @@ import { fetchReadings } from '../api.js';
 // Du lieu bieu do cho khoang thoi gian + thiet bi dang chon.
 // Ban ghi moi den qua SSE chi danh dau "can nap lai"; viec nap lai bi gioi
 // han toi da 1 lan / minRefreshMs de khong ban API moi 5 giay voi khoang 24h.
-export function useReadings(period, device, minRefreshMs) {
+export function useReadings(period, device, minRefreshMs, kind) {
   const enabled = !!device && (period.mode === 'recent' || period.dates.length > 0);
   const params = new URLSearchParams(period.mode === 'recent'
     ? { range: period.range }
     : { dates: period.dates.join(',') });
   if (device) params.set('device', device);
+  if (kind === 'fan') params.set('kind', kind);
   const key = params.toString();
   const [result, setResult] = useState(null);
   const [fetchingKey, setFetchingKey] = useState(null);

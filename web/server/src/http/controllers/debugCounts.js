@@ -1,13 +1,6 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { isIP } from 'node:net';
+import { timingSafeEqual } from 'node:crypto';
+import { digest, isLoopback } from '../access.js';
 import { CountsError, failure } from '../../services/debugCounts.js';
-
-function isLoopback(address) {
-  if (address === '::1') return true;
-  const ipv4 = address?.startsWith('::ffff:') ? address.slice(7) : address;
-  return isIP(ipv4 || '') === 4 && ipv4.startsWith('127.');
-}
-const digest = (value) => createHash('sha256').update(value).digest();
 
 export function debugCountsHandler(counts, { token = '' } = {}) {
   const expected = token ? digest(token) : null;

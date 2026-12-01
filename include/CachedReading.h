@@ -4,7 +4,7 @@
 
 // Version 1 journal format, ESP32 little endian. No pointers or String objects.
 struct CachedReading {
-  enum Flag : uint8_t { Dht = 1, DhtStale = 2, Lux = 4, Pm = 8, Wifi = 16 };
+  enum Flag : uint8_t { Dht = 1, DhtStale = 2, Lux = 4, Pm = 8, Wifi = 16, Fan = 32 };
   uint64_t epochMs = 0;
   uint64_t uptimeMs = 0;
   uint32_t bootId = 0;
@@ -19,6 +19,10 @@ struct CachedReading {
   bool dhtStale() const { return flags & DhtStale; }
   bool hasLux() const { return flags & Lux; }
   bool hasPm() const { return flags & Pm; }
+  bool hasFan() const { return flags & Fan; }
+  // Fan records reuse the temperature slot to preserve the on-disk layout.
+  void setFanRpm(uint32_t rpm) { flags |= Fan; temperature = static_cast<float>(rpm); }
+  uint32_t fanRpm() const { return static_cast<uint32_t>(temperature); }
 };
 static_assert(sizeof(CachedReading) == 64, "Cache record layout changed: migrate the journal");
 static_assert(offsetof(CachedReading, crc) == 60, "Unexpected journal padding");

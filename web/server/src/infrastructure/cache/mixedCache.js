@@ -14,9 +14,9 @@ export const mixedTarget = (target) => ({ ...cacheTarget(target), aggregatePath:
 // Reconstruct only its normalized metric inputs, never normalize raw disk rows.
 export function validateManifest(value) {
   const row = hydrateReading(value?.summary);
-  const { temperature, humidity, lux, pm1_0, pm2_5, pm10, rssi } = row;
+  const { temperature, humidity, lux, pm1_0, pm2_5, pm10, fanRpm, rssi } = row;
   const checked = validateSummary(row.id, { deviceName: row.device, location: row.location,
-    timestamp: row.time / 1000, aggregation: row.aggregation, coverage: { version: 1, sources: value.sources }, rssi,
+    timestamp: row.time / 1000, aggregation: row.aggregation, coverage: { version: 1, sources: value.sources }, fanRpm, rssi,
     sensors: { DHT11: { ok: true, temperature, humidity }, BH1750: { ok: true, lux }, PM: { ok: true, pm1_0, pm2_5, pm10 } } });
   return { summary: row, sources: structuredClone(checked.sources) };
 }

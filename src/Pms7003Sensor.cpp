@@ -7,6 +7,8 @@ Pms7003Sensor::Pms7003Sensor(HardwareSerial &serial, int rxPin, int txPin,
       _bytesReceived(0), _pm1_0(0), _pm2_5(0), _pm10(0) {}
 
 void Pms7003Sensor::begin() {
+  _pos = 0;
+  _hasReading = false;
   _serial.begin(9600, SERIAL_8N1, _rxPin, _txPin);
   // Luc gan chan RX, UART co the nhan 1 byte rac -> bo di de bytesReceived()
   // chi dem byte that su den tu cam bien.

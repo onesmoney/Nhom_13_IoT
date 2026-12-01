@@ -54,7 +54,7 @@ export function planDownsampling(entries, options) {
           !Number.isFinite(a.firstTime) || !Number.isFinite(a.lastTime) ||
           a.firstTime < start || a.firstTime > row.time || a.lastTime < row.time || a.lastTime >= a.bucketEnd ||
           !METRICS.every((name) => {
-            const m = a.metrics?.[name];
+            const m = row.aggregation?.metrics[name];
             return m && Number.isSafeInteger(m.count) && m.count >= 0 && m.count <= a.sourceCount &&
               (m.count === 0 ? m.sum === 0 && m.min == null && m.max == null :
                 Number.isFinite(m.sum) && Number.isFinite(m.min) && Number.isFinite(m.max) && m.min <= m.max);
@@ -106,6 +106,7 @@ export function planDownsampling(entries, options) {
       PM: { ...sensors.PM, ok: metrics.pm1_0.count > 0 || metrics.pm2_5.count > 0 || metrics.pm10.count > 0, pm1_0: medians.pm1_0, pm2_5: medians.pm2_5, pm10: medians.pm10 },
     };
     value.rssi = medians.rssi;
+    value.fanRpm = medians.fanRpm;
     value.aggregation = {
       version: 1, method: 'median', bucketMinutes: o.bucketMinutes,
       bucketStart: g.bucketStart, bucketEnd: g.bucketEnd, sourceCount: g.rows.length, metrics,

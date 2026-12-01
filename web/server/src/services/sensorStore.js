@@ -29,7 +29,7 @@ const budgetError = () => Object.assign(new Error('Truy vấn vượt 100.000 b�
 // The scanned cursor is independent of listener rows: a newest-row event does
 // not prove that the gap preceding it has been fetched. Only snapshots advance it.
 export class SensorStore extends EventEmitter {
-  constructor({ firebase, dataPath = 'sensorData', aggregatePath = null, compaction = {}, historyHours = 168, cacheFile = null,
+  constructor({ firebase, firebaseCredentials, dataPath = 'sensorData', aggregatePath = null, compaction = {}, historyHours = 168, cacheFile = null,
     historyClosedTtlMs = 86400000, historyCurrentTtlMs = 30000,
     historyCacheEntries = 32, historyCacheBytes = 32 * 1024 * 1024,
     readTimeoutMs = 15000, syncTimeoutMs = 120000 },
@@ -60,6 +60,7 @@ export class SensorStore extends EventEmitter {
     this.availabilityCache = new Map();
     this.calendarStartCache = new Map();
     this.firebaseConfig = firebase;
+    this.firebaseCredentials = firebaseCredentials;
     Object.assign(this, validatePaths(dataPath, aggregatePath || (compaction.enabled ? 'sensorData5m' : null)));
     this.generation = 0;
     this.manifests = new Map();
@@ -165,7 +166,7 @@ export class SensorStore extends EventEmitter {
       if (this.connect) this.dataRef = await this.bounded(() => this.connect());
       else {
         this.app ??= this.adapter.initialize(this.firebaseConfig);
-        await this.bounded(() => this.adapter.authenticate(this.app));
+        await this.bounded(() => this.adapter.authenticate(this.app, this.firebaseCredentials));
         this.dataRef = this.adapter.reference(this.app, this.dataPath);
       }
       if (this.stopped) return;
