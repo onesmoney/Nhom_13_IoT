@@ -64,8 +64,38 @@ int main() {
     assert(step(120000 + DustFanController::RestMs - 10000, 10) == 0);
     assert(step(120000 + DustFanController::RestMs, 10) == 0 && fan.state() == DustFanController::State::Idle);
     assert(step(120000 + DustFanController::RestMs + 5000, 200) > 0);
-    assert(step(120000 + DustFanController::RestMs + 10000, 200, false) == 0);
+  }
+  {
+    DustFanController fan;
+    // The outage starts just before the millis counter wraps.
+    const uint32_t outage = UINT32_MAX - 1000;
+    const auto missing = [&](uint32_t elapsed) {
+      return fan.update(outage + elapsed, false, 0, 0, 35, 1);
+    };
+    assert(fan.update(outage - 10000, false, 0, 0, 35, 1) == 0);
+    assert(fan.update(outage - 5000, true, 90, 1, 35, 1) == 100);
+    assert(missing(0) == 100 && fan.state() == DustFanController::State::Slowing);
+    assert(fan.slowdownRemainingSeconds(outage) == 1800);
+    assert(missing(60000) == 96);
+    assert(missing(15 * 60000) == 52);
+    assert(missing(DustFanController::SignalLossRampMs - 1) == 5);
+    assert(missing(DustFanController::SignalLossRampMs) == 0);
+    assert(missing(DustFanController::SignalLossRampMs + 5000) == 0);
     assert(fan.state() == DustFanController::State::Waiting);
+  }
+  {
+    DustFanController fan;
+    const auto step = [&](uint32_t ms, uint16_t pm, bool fresh = true) {
+      return fan.update(ms, fresh, pm, ms, 35, 10);
+    };
+    assert(step(0, 35) == 30);
+    assert(step(10000, 0, false) == 30);
+    assert(step(910000, 0, false) == 17);
+    assert(step(915000, 15) == 0 && fan.state() == DustFanController::State::Idle);
+    assert(step(920000, 200) > 30 && fan.state() == DustFanController::State::Running);
+    assert(step(925000, 200) == 100);
+    assert(step(930000, 0, false) == 100);
+    assert(fan.slowdownRemainingSeconds(930000) == 1800);
   }
   {
     DustFanController fan;

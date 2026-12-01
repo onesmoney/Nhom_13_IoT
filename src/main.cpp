@@ -219,7 +219,11 @@ void logDeviceStatus(const DeviceStatus &status) {
       snprintf(action, sizeof(action), "Chinh tay; kiem tra cau hinh moi %u giay.", static_cast<unsigned>(status.settingsCheckSeconds));
       break;
     case DeviceStatus::Phase::Waiting:
-      snprintf(action, sizeof(action), "Cho mau PM2.5 hop le de dieu toc.");
+      if (left > 0) {
+        snprintf(action, sizeof(action), "Mat PM2.5; giam toc, dung sau %02lu:%02lu neu chua co mau moi.", left / 60, left % 60);
+      } else {
+        snprintf(action, sizeof(action), "Cho mau PM2.5 hop le de dieu toc.");
+      }
       break;
     case DeviceStatus::Phase::Idle:
       snprintf(action, sizeof(action), "Dang dung; bat khi PM2.5 dat %u ug/m3.", threshold);
@@ -267,6 +271,10 @@ void reportDeviceStatus(const DeviceSettings &settings, bool receivedSettings, b
         case DustFanController::State::Running:
           status.phase = DeviceStatus::Phase::Trial;
           status.remainingSeconds = dustFan.trialRemainingSeconds(now, settings.fanTrialMinutes);
+          break;
+        case DustFanController::State::Slowing:
+          status.phase = DeviceStatus::Phase::Waiting;
+          status.remainingSeconds = dustFan.slowdownRemainingSeconds(now);
           break;
         case DustFanController::State::Resting:
           status.phase = DeviceStatus::Phase::Resting;
@@ -412,6 +420,9 @@ void buildClimateLines(String &line1, String &line2) {
         case DustFanController::State::Waiting: line1 = "Quat: Cho PM2.5"; break;
         case DustFanController::State::Idle: line1 = "Quat: Bui thap"; break;
         case DustFanController::State::Running: line1 = "Quat: Tu dong"; break;
+        case DustFanController::State::Slowing:
+          line1 = "Giam toc: " + String((dustFan.slowdownRemainingSeconds(millis()) + 59) / 60) + " ph";
+          break;
         case DustFanController::State::Resting:
           line1 = "Quat: Nghi " + String(dustFan.restMinutes(millis())) + " ph";
           break;

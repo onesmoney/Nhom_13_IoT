@@ -4,8 +4,9 @@
 
 class DustFanController {
 public:
-  enum class State { Waiting, Idle, Running, Resting };
+  enum class State { Waiting, Idle, Running, Slowing, Resting };
   static constexpr uint32_t RestMs = 30UL * 60 * 1000;
+  static constexpr uint32_t SignalLossRampMs = 30UL * 60 * 1000;
   static constexpr uint32_t SampleIntervalMs = 5000;
 
   void resetMeasurement() {
@@ -17,6 +18,17 @@ public:
                   uint32_t threshold, uint32_t trialMinutes) {
     if (_state == State::Resting && now - _phaseStarted >= RestMs) _state = State::Idle;
     if (!fresh) {
+      if (_state == State::Running) {
+        _state = State::Slowing;
+        _phaseStarted = now;
+        _hasAverage = false;
+      }
+      if (_state == State::Slowing) {
+        const uint32_t elapsed = now - _phaseStarted;
+        if (elapsed < SignalLossRampMs) {
+          return MinFanDuty + (_runningDuty - MinFanDuty) * (SignalLossRampMs - elapsed) / SignalLossRampMs;
+        }
+      }
       resetMeasurement();
       return 0;
     }
@@ -52,10 +64,15 @@ public:
       startTrial(now);
     }
 
-    if (_average <= threshold) return 30;
-    if (_average >= 2 * threshold) return 100;
-    const auto steps = static_cast<uint32_t>((_average - threshold) * 14 / threshold);
-    return 30 + 5 * steps;
+    if (_average <= threshold) {
+      _runningDuty = 30;
+    } else if (_average >= 2 * threshold) {
+      _runningDuty = 100;
+    } else {
+      const auto steps = static_cast<uint32_t>((_average - threshold) * 14 / threshold);
+      _runningDuty = 30 + 5 * steps;
+    }
+    return _runningDuty;
   }
 
   State state() const { return _state; }
@@ -65,11 +82,17 @@ public:
   uint32_t restRemainingSeconds(uint32_t now) const {
     return _state == State::Resting ? remainingSeconds(now, RestMs) : 0;
   }
+  uint32_t slowdownRemainingSeconds(uint32_t now) const {
+    return _state == State::Slowing ? remainingSeconds(now, SignalLossRampMs) : 0;
+  }
   uint32_t restMinutes(uint32_t now) const {
     return (restRemainingSeconds(now) + 59) / 60;
   }
 
 private:
+  // The P14 Pro stops below this duty. Hold the floor until the ramp ends.
+  static constexpr uint32_t MinFanDuty = 5;
+
   uint32_t remainingSeconds(uint32_t now, uint32_t durationMs) const {
     const uint32_t elapsed = now - _phaseStarted;
     return elapsed < durationMs ? (durationMs - elapsed + 999) / 1000 : 0;
@@ -85,6 +108,7 @@ private:
   float _baseline = 0;
   bool _hasAverage = false;
   uint32_t _phaseStarted = 0;
+  uint32_t _runningDuty = 0;
   uint32_t _lastSampleAt = 0;
   uint32_t _lastStamp = 0;
 };
