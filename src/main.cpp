@@ -6,6 +6,7 @@
 #include "Bh1750Sensor.h"
 #include "Pms7003Sensor.h"
 #include "DustFanController.h"
+#include "FanStartup.h"
 #include "StatusDisplay.h"
 #include "RgbLed.h"
 #include "ClockTime.h"
@@ -35,6 +36,7 @@ RgbLed rgbLed(27, 26, 25);
 // chon), VCC -> 5V/VIN, GND chung. Khong dung chung chan voi BH1750/OLED.
 Pms7003Sensor pms7003(Serial2, 17, 16);
 DustFanController dustFan;
+FanStartup fanStartup;
 DeviceSettings dustFanSettings;
 bool pmsActive = false;
 bool automaticFan = false;
@@ -209,7 +211,7 @@ void logDeviceStatus(const DeviceStatus &status) {
   if (status.rpm >= 0) snprintf(rpm, sizeof(rpm), "%ld", static_cast<long>(status.rpm));
   char action[144] = {};
   const auto threshold = static_cast<unsigned>(status.pm25Threshold);
-  const auto left = static_cast<unsigned long>(status.remainingSeconds);
+  const auto left = static_cast<unsigned long>((status.remainingMs + 999) / 1000);
   switch (status.phase) {
     case DeviceStatus::Phase::Sensor:
     case DeviceStatus::Phase::Settings:
@@ -218,9 +220,13 @@ void logDeviceStatus(const DeviceStatus &status) {
     case DeviceStatus::Phase::Manual:
       snprintf(action, sizeof(action), "Chinh tay; kiem tra cau hinh moi %u giay.", static_cast<unsigned>(status.settingsCheckSeconds));
       break;
+    case DeviceStatus::Phase::Timed:
+      snprintf(action, sizeof(action), "Dang chay hen gio; tro lai tu dong sau %02lu:%02lu.", left / 60, left % 60);
+      break;
     case DeviceStatus::Phase::Waiting:
       if (left > 0) {
-        snprintf(action, sizeof(action), "Mat PM2.5; giam toc, dung sau %02lu:%02lu neu chua co mau moi.", left / 60, left % 60);
+        const char *note = status.pwmPercent > 0 ? "Mat PM2.5; giam toc, dung sau" : "Cho PM2.5; chay du phong sau";
+        snprintf(action, sizeof(action), "%s %02lu:%02lu neu chua co mau moi.", note, left / 60, left % 60);
       } else {
         snprintf(action, sizeof(action), "Cho mau PM2.5 hop le de dieu toc.");
       }
@@ -266,19 +272,32 @@ void reportDeviceStatus(const DeviceSettings &settings, bool receivedSettings, b
       status.sampleIntervalSeconds = (settings.fanDustSource[0] ? FirebaseUploader::RemoteDustPollMs :
            DustFanController::SampleIntervalMs) / 1000;
       switch (dustFan.state()) {
-        case DustFanController::State::Waiting: status.phase = DeviceStatus::Phase::Waiting; break;
+        case DustFanController::State::Waiting:
+          status.phase = DeviceStatus::Phase::Waiting;
+          status.remainingMs = dustFan.waitRemainingMs(now);
+          break;
         case DustFanController::State::Idle: status.phase = DeviceStatus::Phase::Idle; break;
         case DustFanController::State::Running:
           status.phase = DeviceStatus::Phase::Trial;
-          status.remainingSeconds = dustFan.trialRemainingSeconds(now, settings.fanTrialMinutes);
+          status.remainingMs = dustFan.trialRemainingSeconds(now, settings.fanTrialMinutes) * 1000;
           break;
         case DustFanController::State::Slowing:
           status.phase = DeviceStatus::Phase::Waiting;
-          status.remainingSeconds = dustFan.slowdownRemainingSeconds(now);
+          status.remainingMs = dustFan.slowdownRemainingMs(now);
           break;
         case DustFanController::State::Resting:
           status.phase = DeviceStatus::Phase::Resting;
-          status.remainingSeconds = dustFan.restRemainingSeconds(now);
+          status.remainingMs = dustFan.restRemainingMs(now);
+          break;
+        case DustFanController::State::Fallback:
+          status.phase = DeviceStatus::Phase::Trial;
+          status.remainingMs = dustFan.fallbackRemainingMs(now);
+          break;
+        case DustFanController::State::Timed:
+          status.phase = DeviceStatus::Phase::Timed;
+          status.remainingMs = dustFan.timedRemainingMs(now);
+          status.timedRunId = dustFan.timedRunId();
+          status.targetPwmPercent = dustFan.timedDuty();
           break;
       }
     }
@@ -287,10 +306,10 @@ void reportDeviceStatus(const DeviceSettings &settings, bool receivedSettings, b
     status.sampleIntervalSeconds = settings.pushIntervalSeconds;
   }
 
-  const uint32_t elapsed = (now - lastReportedAt) / 1000;
-  const uint32_t expectedSeconds = elapsed < lastReported.remainingSeconds ? lastReported.remainingSeconds - elapsed : 0;
-  const bool newTrial = status.phase == DeviceStatus::Phase::Trial && status.remainingSeconds > expectedSeconds + 1;
-  if (FIREBASE_UPLOAD_ENABLED && (printStatus || !reported || !status.sameState(lastReported) || newTrial)) {
+  const uint32_t elapsed = now - lastReportedAt;
+  const uint32_t expectedMs = elapsed < lastReported.remainingMs ? lastReported.remainingMs - elapsed : 0;
+  const bool newDeadline = status.remainingMs > expectedMs + 1000;
+  if (FIREBASE_UPLOAD_ENABLED && (printStatus || !reported || !status.sameState(lastReported) || newDeadline)) {
     firebase.reportDeviceStatus(status, now);
     lastReported = status;
     lastReportedAt = now;
@@ -307,7 +326,7 @@ void runDeviceRole() {
   waitingForSettings = FIREBASE_UPLOAD_ENABLED && !receivedThisBoot &&
       millis() - settingsBootAt < SETTINGS_BOOT_WAIT_MS;
   const bool fanRole = settings.role == DeviceSettings::Role::Fan;
-  const bool useDust = fanRole && receivedThisBoot && settings.fanMode == DeviceSettings::FanMode::Dust;
+  const bool useDust = receivedThisBoot && settings.usesDustControl();
   if (useDust && (!automaticFan || !settings.sameDustControl(dustFanSettings))) {
     dustFan.resetMeasurement();
     dustFanSettings = settings;
@@ -332,12 +351,22 @@ void runDeviceRole() {
     uint32_t stamp = now - pms7003.dataAgeMs();
     if (!localDust) hasFreshPm = firebase.readRemoteDust(settings.fanDustSource, pm25, stamp);
     const auto previous = dustFan.state();
+    FirebaseUploader::FanRunNow command{};
+    if (firebase.takeFanRunNow(command)) {
+      if (command.revoked) {
+        dustFan.cancelTimedRun();
+      } else if (fanPwmReady) {
+        if (command.runId) dustFan.setTimedDuty(now, command.runId, command.dutyPercent);
+        else dustFan.runNow(now, command.dutyPercent, command.durationMinutes, command.issuedAt);
+      }
+    }
     requestedDuty = dustFan.update(now, hasFreshPm, pm25, stamp, settings.fanPm25Threshold, settings.fanTrialMinutes);
     if (previous != DustFanController::State::Resting && dustFan.state() == DustFanController::State::Resting) {
       Serial.printf("%s [FAN-AUTO] PM2.5 khong giam du; lenh PWM=0%%; nghi 30 phut.\n", LogTimestamp().c_str());
     }
   }
-  const bool pwmChanged = setFanDuty(requestedDuty);
+  const bool gentleStart = settings.fanStartMode == DeviceSettings::FanStartMode::Gentle;
+  const bool pwmChanged = setFanDuty(fanStartup.update(millis(), requestedDuty, gentleStart));
   updateFanTachometer(fanRole, pwmChanged);
   if (useDust && dustFan.state() == DustFanController::State::Resting && fanDuty == 0 && !fanStopWarningSent &&
       fanRpm > 0 && millis() - fanDutyChangedAt >= FAN_STOP_SETTLE_MS) {
@@ -417,7 +446,9 @@ void buildClimateLines(String &line1, String &line2) {
     line1 = waitingForSettings ? "Dang doc cau hinh" : "Dieu khien quat";
     if (automaticFan) {
       switch (dustFan.state()) {
-        case DustFanController::State::Waiting: line1 = "Quat: Cho PM2.5"; break;
+        case DustFanController::State::Waiting:
+          line1 = "Cho PM2.5: " + String((dustFan.waitRemainingMs(millis()) + 59999) / 60000) + " ph";
+          break;
         case DustFanController::State::Idle: line1 = "Quat: Bui thap"; break;
         case DustFanController::State::Running: line1 = "Quat: Tu dong"; break;
         case DustFanController::State::Slowing:
@@ -426,6 +457,8 @@ void buildClimateLines(String &line1, String &line2) {
         case DustFanController::State::Resting:
           line1 = "Quat: Nghi " + String(dustFan.restMinutes(millis())) + " ph";
           break;
+        case DustFanController::State::Fallback: line1 = "Quat: Du phong"; break;
+        case DustFanController::State::Timed: line1 = "Quat: Hen gio"; break;
       }
     }
     if (!waitingForSettings) {

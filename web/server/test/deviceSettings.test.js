@@ -4,7 +4,7 @@ import { request } from 'node:http';
 import test from 'node:test';
 import { createApp } from '../src/app.js';
 import { createDeviceSettingsRepository } from '../src/infrastructure/firebase/deviceSettings.js';
-import { DEFAULT_DEVICE_SETTINGS } from '../../shared/deviceSettings.mjs';
+import { DEFAULT_DEVICE_SETTINGS, FAN_RUN_NOW_TTL_MS } from '../../shared/deviceSettings.mjs';
 import { normalizeReading, toChartPoints } from '../src/domain/readings.js';
 import { hydrateReading } from '../src/infrastructure/cache/fileCache.js';
 
@@ -21,9 +21,11 @@ const configPatch = (device, settings) => Object.fromEntries(
 async function fixture(t) {
   const records = { [offline]: { registered: true } };
   const names = {};
+  const statuses = {};
   const writes = [];
   let rejectWrite = false;
   let interruptedWrite = false;
+  let beforeTimedWrite;
   const repository = createDeviceSettingsRepository({
     databaseURL: 'https://test.firebaseio.com',
     getUser: () => ({ getIdToken: async () => 'id-token' }),
@@ -33,6 +35,36 @@ async function fixture(t) {
       if (url.pathname === '/deviceSettings/displayNames.json') {
         assert.equal(options.method, undefined);
         return Response.json(names);
+      }
+      if (url.pathname.startsWith('/deviceStatus/')) {
+        assert.equal(options.method, undefined);
+        const device = decodeURIComponent(url.pathname.slice('/deviceStatus/'.length, -5));
+        return Response.json(statuses[device] ?? null);
+      }
+      if (url.pathname.startsWith('/deviceSettings/') && url.pathname.endsWith('/config.json')) {
+        assert.equal(options.method, undefined);
+        const device = decodeURIComponent(url.pathname.slice('/deviceSettings/'.length, -'/config.json'.length));
+        return Response.json(records[device]?.config ?? null);
+      }
+      if (url.pathname.endsWith('/fanRunNow.json')) {
+        const device = decodeURIComponent(url.pathname.split('/')[2]);
+        if (!options.method) {
+          assert.equal(options.headers['X-Firebase-ETag'], 'true');
+          const command = records[device]?.fanRunNow ?? null;
+          return Response.json(command, { headers: { ETag: JSON.stringify(command) } });
+        }
+        beforeTimedWrite?.();
+        beforeTimedWrite = undefined;
+        if (options.headers['If-Match'] !== JSON.stringify(records[device]?.fanRunNow ?? null)) {
+          return new Response(null, { status: 412 });
+        }
+        assert.equal(url.searchParams.get('print'), null);
+        assert.ok(['PUT', 'DELETE'].includes(options.method));
+        const value = options.method === 'DELETE' ? null : JSON.parse(options.body);
+        writes.push({ [`${device}/fanRunNow`]: value });
+        if (value === null) delete records[device].fanRunNow;
+        else records[device].fanRunNow = value;
+        return Response.json(value);
       }
       assert.equal(url.pathname, '/deviceSettings.json');
       if (!options.method) return Response.json({ ...records, displayNames: names });
@@ -50,8 +82,13 @@ async function fixture(t) {
           continue;
         }
         const [device, child, field] = path.split('/');
-        assert.equal(child, 'config');
         records[device] ??= {};
+        if (child === 'fanRunNow') {
+          if (value === null) delete records[device].fanRunNow;
+          else records[device].fanRunNow = value;
+          continue;
+        }
+        assert.equal(child, 'config');
         assert.ok(field);
         records[device].config ??= {};
         records[device].config[field] = value;
@@ -66,12 +103,17 @@ async function fixture(t) {
   t.after(() => server.close());
   const url = `http://127.0.0.1:${server.address().port}/api/device-settings`;
   return {
-    records, writes,
+    records, statuses, writes,
+    raceTimedWrite: (callback) => { beforeTimedWrite = callback; },
     denyWrites: () => { rejectWrite = true; },
     interruptWrites: () => { interruptedWrite = true; },
     read: async (device) => (await fetch(`${url}?device=${encodeURIComponent(device)}`)).json(),
     readNames: async () => (await fetch(`${url}/names`)).json(),
     readDevices: async () => (await fetch(`${url}/devices`)).json(),
+    runNow: (device, values = { dutyPercent: 42, durationMinutes: 7 }) =>
+      fetch(`${url}/${encodeURIComponent(device)}/run-now`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values),
+      }),
     write: (body, { device = first, headers = {} } = {}) => new Promise((resolve, reject) => {
       const req = request(`${url}/${encodeURIComponent(device)}`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers },
@@ -88,6 +130,104 @@ async function fixture(t) {
     }),
   };
 }
+
+test('run now queues a short-lived command for an online fan resting or waiting for a sample', async (t) => {
+  const { records, statuses, runNow, writes, write } = await fixture(t);
+  records[first] = { config: { ...config, role: 'fan', fanMode: 'dust' } };
+  assert.equal((await runNow('bad')).status, 400);
+  assert.equal((await runNow(first)).status, 409);
+  assert.equal((await runNow(first, { dutyPercent: 4, durationMinutes: 7 })).status, 400);
+  assert.equal((await runNow(first, { dutyPercent: 42, durationMinutes: 61 })).status, 400);
+  assert.equal((await runNow(first, {})).status, 400);
+  const resting = {
+    role: 'fan', phase: 'resting', updatedAt: Date.now(), remainingMs: 1000000,
+    pwmReady: true, wifiConnected: true, firebaseAuthenticated: true,
+  };
+  statuses[first] = { ...resting, updatedAt: Date.now() - 100000 };
+  assert.equal((await runNow(first)).status, 409);
+  statuses[first] = { ...resting, remainingMs: 0 };
+  assert.equal((await runNow(first)).status, 409);
+  assert.equal(writes.length, 0);
+
+  statuses[first] = resting;
+  const response = await runNow(first);
+  assert.equal(response.status, 202);
+  const { issuedAt, expiresAt } = await response.json();
+  assert.equal(expiresAt - issuedAt, FAN_RUN_NOW_TTL_MS);
+  assert.deepEqual(writes, [{ [`${first}/fanRunNow`]: { issuedAt, dutyPercent: 42, durationMinutes: 7 } }]);
+
+  statuses[first] = { ...resting, phase: 'waiting', pwmPercent: 54 };
+  assert.equal((await runNow(first)).status, 409);
+  statuses[first] = { ...resting, phase: 'waiting', pwmPercent: 0 };
+  const waiting = await runNow(first, { dutyPercent: 70, durationMinutes: 15 });
+  assert.equal(waiting.status, 202);
+  const { issuedAt: runId } = await waiting.json();
+  assert.deepEqual(writes[1], { [`${first}/fanRunNow`]: { issuedAt: runId, dutyPercent: 70, durationMinutes: 15 } });
+  statuses[first] = {
+    ...resting, phase: 'manual', timedRunId: runId, pwmPercent: 21, targetPwmPercent: 70, remainingMs: 420000,
+  };
+  assert.equal((await runNow(first, { dutyPercent: 85, runId: runId - 1 })).status, 409);
+  assert.equal((await runNow(first, { dutyPercent: 85, runId, durationMinutes: 15 })).status, 400);
+  const speed = await runNow(first, { dutyPercent: 85, runId });
+  assert.equal(speed.status, 202);
+  assert.deepEqual(writes[2], { [`${first}/fanRunNow`]: { issuedAt: (await speed.json()).issuedAt, dutyPercent: 85, runId } });
+  statuses[first].remainingMs = 0;
+  assert.equal((await runNow(first, { dutyPercent: 85, runId })).status, 409);
+  assert.equal(writes.length, 3);
+  statuses[first].remainingMs = 420000;
+
+  const manual = { fanMode: 'manual', fanDutyPercent: 50, settingsCheckIntervalSeconds: 5 };
+  assert.equal((await write({ scope: 'current', settings: manual })).status, 200);
+  assert.deepEqual(writes[3], { ...configPatch(first, manual), [`${first}/fanRunNow`]: null });
+  assert.equal(records[first].fanRunNow, undefined);
+  assert.equal((await runNow(first, { dutyPercent: 85, runId })).status, 409);
+  assert.equal(writes.length, 4);
+});
+
+test('cancel only removes the active timed run and a late speed change cannot restore it', async (t) => {
+  const { records, statuses, runNow, writes, raceTimedWrite } = await fixture(t);
+  const runId = Date.now() - 1000;
+  const start = { issuedAt: runId, dutyPercent: 70, durationMinutes: 10 };
+  records[first] = { config: { role: 'fan', fanMode: 'dust' }, fanRunNow: start };
+  statuses[first] = {
+    role: 'fan', phase: 'manual', updatedAt: Date.now(), remainingMs: 420000,
+    timedRunId: runId, pwmReady: true, wifiConnected: true, firebaseAuthenticated: true,
+  };
+  assert.equal((await runNow(first, { cancel: true })).status, 400);
+  assert.equal((await runNow(first, { cancel: true, runId, dutyPercent: 85 })).status, 400);
+  assert.equal((await runNow(first, { cancel: true, runId: runId - 1 })).status, 409);
+  assert.equal(writes.length, 0);
+
+  raceTimedWrite(() => { records[first].fanRunNow = { issuedAt: runId + 1, runId, dutyPercent: 85 }; });
+  const cancelled = await runNow(first, { cancel: true, runId });
+  assert.equal(cancelled.status, 202);
+  const { issuedAt, expiresAt } = await cancelled.json();
+  assert.equal(expiresAt - issuedAt, FAN_RUN_NOW_TTL_MS);
+  assert.deepEqual(writes, [{ [`${first}/fanRunNow`]: null }]);
+  assert.equal(records[first].fanRunNow, undefined);
+  assert.equal((await runNow(first, { dutyPercent: 90, runId })).status, 409);
+  assert.equal((await runNow(first, { cancel: true, runId })).status, 202);
+  assert.equal(writes.length, 1);
+
+  records[first].fanRunNow = start;
+  const laterStart = { ...start, issuedAt };
+  raceTimedWrite(() => { records[first].fanRunNow = laterStart; });
+  assert.equal((await runNow(first, { cancel: true, runId })).status, 409);
+  assert.equal(records[first].fanRunNow, laterStart);
+  assert.equal(writes.length, 1);
+});
+
+test('fan startup mode defaults to gentle and can be changed on one fan', async (t) => {
+  const { read, write, writes, records } = await fixture(t);
+  records[first] = { config: { ...config, ...fanConfig } };
+  assert.equal((await read(first)).settings.fanStartMode, 'gentle');
+  const patch = { settingsCheckIntervalSeconds: 5, fanStartMode: 'fast' };
+  assert.equal((await write({ scope: 'current', settings: { ...patch, fanStartMode: 'invalid' } })).status, 400);
+  assert.equal((await write({ scope: 'all', settings: patch })).status, 400);
+  assert.equal((await write({ scope: 'current', settings: patch })).status, 200);
+  assert.deepEqual(writes, [configPatch(first, patch)]);
+  assert.equal((await read(first)).settings.fanStartMode, 'fast');
+});
 
 test('display names are saved with settings, stay per device and can be cleared', async (t) => {
   const { read, readNames, write, writes } = await fixture(t);

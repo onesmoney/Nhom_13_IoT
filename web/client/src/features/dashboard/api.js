@@ -13,6 +13,20 @@ export function fetchDeviceSettings(device, signal) {
   return fetchJson(`/api/device-settings?${query}`, signal);
 }
 
+export async function runFanNow(device, settings) {
+  const signal = AbortSignal.timeout(22000);
+  const res = await fetch(`/api/device-settings/${encodeURIComponent(device)}/run-now`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings), signal,
+  })
+    .catch(() => { throw new Error('Máy chủ chưa xác nhận lệnh. Hãy kiểm tra trạng thái quạt.'); });
+  const body = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(body?.error || (settings.cancel ? 'Không gửi được lệnh hủy hẹn giờ.' : 'Không gửi được lệnh chạy quạt.'));
+  if (!Number.isSafeInteger(body?.issuedAt) || !Number.isSafeInteger(body?.expiresAt)) {
+    throw new Error('Máy chủ chưa xác nhận lệnh. Hãy kiểm tra trạng thái quạt.');
+  }
+  return body;
+}
+
 export async function saveDeviceSettings(device, change) {
   const signal = AbortSignal.timeout(25000);
   let response, body;

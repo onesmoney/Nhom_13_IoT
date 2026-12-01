@@ -1,8 +1,10 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import {
-  DEFAULT_DEVICE_SETTINGS, FAN_AUTO_FIELDS, SENSOR_SETTINGS_FIELDS, deviceSettingsErrors, isDeviceDisplayName, isDeviceMac,
+  DEFAULT_DEVICE_SETTINGS, FAN_RUN_NOW_TTL_MS, FAN_SETTINGS_FIELDS, SENSOR_SETTINGS_FIELDS,
+  deviceSettingsErrors, isDeviceDisplayName, isDeviceMac, isRunNowDuty, isRunNowDuration,
 } from '../../../../shared/deviceSettings.mjs';
+import { normalizeDeviceStatus } from '../../domain/deviceStatus.js';
 import { digest, isLoopback } from '../access.js';
 
 function requestError(status, message) {
@@ -68,14 +70,51 @@ export function registerDeviceSettingsRoutes(app, { store, deviceSettings, proxy
     if (isLoopback(req.socket.remoteAddress) && (host === 'localhost' || isLoopback(host))) return next();
     const token = req.get('X-Device-Settings-Token');
     if (expectedToken && token && timingSafeEqual(expectedToken, digest(token))) return next();
-    return res.status(403).json({ error: 'Hãy mở trang bằng localhost hoặc qua cổng quản trị để lưu cấu hình.' });
+    return res.status(403).json({ error: 'Hãy mở trang bằng localhost hoặc qua cổng quản trị để điều khiển thiết bị.' });
   }
+
+  router.put('/:device/run-now', authorizeWrite, express.json({ limit: '1kb' }), async (req, res) => {
+    const { device } = req.params;
+    if (!isDeviceMac(device)) throw requestError(400, 'Thiết bị không hợp lệ.');
+    const { dutyPercent, durationMinutes, runId, cancel } = req.body ?? {};
+    const changing = runId !== undefined;
+    if ((cancel !== undefined && (cancel !== true || !changing || dutyPercent !== undefined)) ||
+        (changing && (!Number.isSafeInteger(runId) || runId < 1700000000000 || durationMinutes !== undefined))) {
+      throw requestError(400, 'Mã lượt chạy hẹn giờ không hợp lệ.');
+    }
+    if (!cancel && (!isRunNowDuty(dutyPercent) || (!changing && !isRunNowDuration(durationMinutes)))) {
+      throw requestError(400, 'Chọn PWM từ 5 đến 100% và thời gian chạy từ 1 đến 60 phút bằng số nguyên.');
+    }
+
+    res.locals.settingsPhase = 'read';
+    const [telemetry, config] = await Promise.all([deviceSettings.readStatus(device), deviceSettings.readConfig(device)]);
+    if (config.role !== 'fan' || config.fanMode !== 'dust') {
+      throw requestError(409, 'Chạy hẹn giờ chỉ khả dụng khi quạt được cài chế độ Tự động theo PM2.5.');
+    }
+    const status = normalizeDeviceStatus(telemetry);
+    const issuedAt = Date.now();
+    const resting = status?.phase === 'resting' && status.phaseEndsAt > issuedAt;
+    const waiting = status?.phase === 'waiting' && status.pwmPercent === 0;
+    if (changing && (status?.phase !== 'timed' || status.timedRunId !== runId || status.phaseEndsAt <= issuedAt)) {
+      throw requestError(409, 'Lượt chạy hẹn giờ đã kết thúc hoặc đã thay đổi.');
+    }
+    if (!changing && (status?.role !== 'fan' || (!resting && !waiting))) {
+      throw requestError(409, 'Chỉ có thể chạy hẹn giờ khi quạt đang nghỉ hoặc đang dừng chờ PM2.5.');
+    }
+    if (!status.wifiConnected || !status.firebaseAuthenticated || !status.pwmReady || issuedAt - status.updatedAt > 90000) {
+      throw requestError(409, 'Chưa thể gửi lệnh. Hãy kiểm tra kết nối và trạng thái PWM của quạt.');
+    }
+    res.locals.settingsPhase = 'write';
+    if (changing) await deviceSettings.changeTimedRun(device, runId, cancel ? null : { issuedAt, dutyPercent, runId });
+    else await deviceSettings.runFanNow(device, { issuedAt, dutyPercent, durationMinutes });
+    res.status(202).json({ issuedAt, expiresAt: issuedAt + FAN_RUN_NOW_TTL_MS });
+  });
 
   router.put('/:device', authorizeWrite, express.json({ limit: '2kb' }), async (req, res) => {
     const { device } = req.params;
     const { scope, targetDevice, settings } = req.body ?? {};
     const hasSensorSettings = SENSOR_SETTINGS_FIELDS.some((field) => settings?.[field] !== undefined);
-    const fanSettings = Object.fromEntries(FAN_AUTO_FIELDS.filter((field) => settings?.[field] !== undefined)
+    const fanSettings = Object.fromEntries(FAN_SETTINGS_FIELDS.filter((field) => settings?.[field] !== undefined)
       .map((field) => [field, settings[field]]));
     const hasFanSettings = Object.keys(fanSettings).length > 0;
     const errors = deviceSettingsErrors(settings, {

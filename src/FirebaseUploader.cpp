@@ -11,6 +11,7 @@
 #include <esp_timer.h>
 #include <sys/time.h>
 #include <algorithm>
+#include <stddef.h>
 #include "OfflineCacheConfig.h"
 
 namespace {
@@ -22,6 +23,8 @@ constexpr uint32_t remoteDustErrorLogMs = 60000;
 constexpr uint32_t deviceStatusMaxAgeMs = 90000;
 constexpr uint32_t deviceStatusMinSendMs = 5000;
 constexpr uint32_t deviceStatusRetryMs = 30000;
+constexpr uint32_t fanRunNowPollMs = 2000;
+constexpr uint32_t fanRunNowLifetimeMs = 15000;
 constexpr int remoteDustRecentMaxBytes = 24 * 1024;
 constexpr int maxSettingsResponseBytes = 1024;
 constexpr char settingsNamespace[] = "device-config";
@@ -31,8 +34,9 @@ DeviceSettings loadCachedSettings() {
   Preferences preferences;
   DeviceSettings cached;
   if (!preferences.begin(settingsNamespace, true)) return cached;
-  if (preferences.getBytesLength(settingsKey) == sizeof(cached) &&
-      preferences.getBytes(settingsKey, &cached, sizeof(cached)) == sizeof(cached) && cached.isValid()) {
+  const size_t cachedSize = preferences.getBytesLength(settingsKey);
+  if ((cachedSize == sizeof(cached) || cachedSize == offsetof(DeviceSettings, fanStartMode)) &&
+      preferences.getBytes(settingsKey, &cached, cachedSize) == cachedSize && cached.isValid()) {
     return cached;
   }
 
@@ -95,6 +99,13 @@ bool decodeSettings(JsonVariantConst config, DeviceSettings &settings) {
     else if (strcmp(value, "manual") != 0) return false;
   }
   const JsonVariantConst threshold = config["fanPm25Threshold"];
+  const JsonVariantConst startMode = config["fanStartMode"];
+  if (!startMode.isNull()) {
+    const char *value = startMode.as<const char *>();
+    if (!value) return false;
+    if (strcmp(value, "fast") == 0) settings.fanStartMode = DeviceSettings::FanStartMode::Fast;
+    else if (strcmp(value, "gentle") != 0) return false;
+  }
   const JsonVariantConst trial = config["fanTrialMinutes"];
   if (!threshold.isNull()) {
     if (!threshold.is<uint32_t>()) return false;
@@ -121,11 +132,19 @@ uint64_t epochMillis() {
   return now.tv_sec > 1700000000 ? uint64_t(now.tv_sec) * 1000 + now.tv_usec / 1000 : 0;
 }
 
+bool freshFanRunNow(uint64_t issuedAt) {
+  const uint64_t now = epochMillis();
+  const uint64_t uptimeMs = esp_timer_get_time() / 1000;
+  return now > uptimeMs && issuedAt > now - uptimeMs &&
+      issuedAt <= now + 5000 && issuedAt > now - fanRunNowLifetimeMs;
+}
+
 const char *devicePhaseName(DeviceStatus::Phase phase) {
   switch (phase) {
     case DeviceStatus::Phase::Sensor: return "sensor";
     case DeviceStatus::Phase::Settings: return "settings";
     case DeviceStatus::Phase::Manual: return "manual";
+    case DeviceStatus::Phase::Timed: return "manual";
     case DeviceStatus::Phase::Waiting: return "waiting";
     case DeviceStatus::Phase::Idle: return "idle";
     case DeviceStatus::Phase::Trial: return "trial";
@@ -580,12 +599,18 @@ void FirebaseUploader::networkLoop() {
       if (!_authed) { vTaskDelay(pdMS_TO_TICKS(10000)); continue; }
       _authenticatedAt = millis();
     }
-    if (settingsPoll.due(millis(), settings().settingsCheckIntervalSeconds * 1000UL, true)) {
+    portENTER_CRITICAL(&_statusLock);
+    const bool canRunNow = _deviceStatus.phase == DeviceStatus::Phase::Timed || _deviceStatus.phase == DeviceStatus::Phase::Resting ||
+        (_deviceStatus.phase == DeviceStatus::Phase::Waiting && _deviceStatus.pwmReady && _deviceStatus.pwmPercent == 0);
+    portEXIT_CRITICAL(&_statusLock);
+    const uint32_t pollMs = canRunNow ? fanRunNowPollMs : settings().settingsCheckIntervalSeconds * 1000UL;
+    if (settingsPoll.due(millis(), pollMs, true)) {
       syncSettings();
       settingsPoll.last = millis();
     }
+    syncDeviceStatus();
     const DeviceSettings current = settings();
-    const bool remoteDust = current.role == DeviceSettings::Role::Fan && current.fanMode == DeviceSettings::FanMode::Dust &&
+    const bool remoteDust = current.usesDustControl() &&
         current.fanDustSource[0] && strcmp(current.fanDustSource, _deviceName.c_str()) != 0;
     if (!remoteDust) {
       dustPoll.seen = false;
@@ -595,7 +620,6 @@ void FirebaseUploader::networkLoop() {
       syncRemoteDust(current.fanDustSource);
       dustPoll.last = millis();
     }
-    syncDeviceStatus();
     if (retryDelayMs && millis() - retryStartedAt < retryDelayMs) {
       vTaskDelay(pdMS_TO_TICKS(100));
       continue;
@@ -744,17 +768,18 @@ void FirebaseUploader::syncSettings() {
     Serial.println("[SETTINGS] Cau hinh Firebase khong hop le.");
   } else {
     const bool changed = !(next == current);
-    bool saved = true;
-    if (changed) {
-      Preferences preferences;
-      saved = preferences.begin(settingsNamespace) &&
-          preferences.putBytes(settingsKey, &next, sizeof(next)) == sizeof(next);
-    }
-    if (saved && (changed || !previouslyReceived)) {
+    const bool automatic = next.usesDustControl();
+    const JsonVariantConst runNow = document["fanRunNow"];
+    const uint64_t runNowAt = runNow["issuedAt"].as<uint64_t>();
+    if (!automatic) _lastFanRunNowAt = std::max(_lastFanRunNowAt, runNowAt);
+    if (changed || !previouslyReceived || !automatic) {
       portENTER_CRITICAL(&_settingsLock);
       _settings = next;
       _receivedSettings = true;
+      if (!automatic) _pendingFanRunNow = {};
       portEXIT_CRITICAL(&_settingsLock);
+    }
+    if (changed || !previouslyReceived) {
       const auto check = static_cast<unsigned long>(next.settingsCheckIntervalSeconds);
       if (next.role == DeviceSettings::Role::Sensor) {
         Serial.printf("[SETTINGS] Vai tro=sensor; kiem tra moi %lu giay.\n", check);
@@ -765,8 +790,29 @@ void FirebaseUploader::syncSettings() {
         Serial.printf("[SETTINGS] Vai tro=fan; che do=chinh tay; PWM=%lu%%; kiem tra moi %lu giay.\n",
                       static_cast<unsigned long>(next.fanDutyPercent), check);
       }
-    } else if (!saved) {
-      Serial.println("[SETTINGS] Loi luu cau hinh vao NVS, se thu lai.");
+    }
+    if (changed || _settingsPersistPending) {
+      Preferences preferences;
+      const bool saved = preferences.begin(settingsNamespace) &&
+          preferences.putBytes(settingsKey, &next, sizeof(next)) == sizeof(next);
+      if (!saved && !_settingsPersistPending) Serial.println("[SETTINGS] Loi luu cau hinh vao NVS, se thu lai.");
+      _settingsPersistPending = !saved;
+    }
+    const uint64_t runId = runNow["runId"].as<uint64_t>();
+    const uint32_t durationMinutes = runNow["durationMinutes"].as<uint32_t>();
+    if (automatic && runNow.isNull()) {
+      portENTER_CRITICAL(&_settingsLock);
+      _pendingFanRunNow = {};
+      _pendingFanRunNow.revoked = true;
+      portEXIT_CRITICAL(&_settingsLock);
+    } else if (automatic &&
+        runNowAt > _lastFanRunNowAt && freshFanRunNow(runNowAt) &&
+        runNow["dutyPercent"].is<uint32_t>() && ((runId && runNow["runId"].is<uint64_t>() && runNow["durationMinutes"].isNull()) ||
+        (runNow["runId"].isNull() && runNow["durationMinutes"].is<uint32_t>()))) {
+      _lastFanRunNowAt = runNowAt;
+      portENTER_CRITICAL(&_settingsLock);
+      _pendingFanRunNow = {runNowAt, runId, runNow["dutyPercent"].as<uint32_t>(), durationMinutes, false};
+      portEXIT_CRITICAL(&_settingsLock);
     }
   }
 
@@ -779,6 +825,14 @@ void FirebaseUploader::syncSettings() {
       Serial.printf("[SETTINGS] Khong dang ky duoc thiet bi (HTTP %d).\n", registered);
     }
   }
+}
+
+bool FirebaseUploader::takeFanRunNow(FanRunNow &command) {
+  portENTER_CRITICAL(&_settingsLock);
+  command = _pendingFanRunNow;
+  _pendingFanRunNow = {};
+  portEXIT_CRITICAL(&_settingsLock);
+  return command.revoked || (command.issuedAt && freshFanRunNow(command.issuedAt));
 }
 
 bool FirebaseUploader::readRemoteDust(const char *source, uint16_t &pm25, uint32_t &sampleStamp) {
@@ -794,21 +848,24 @@ bool FirebaseUploader::readRemoteDust(const char *source, uint16_t &pm25, uint32
 
 void FirebaseUploader::reportDeviceStatus(const DeviceStatus &status, uint32_t sampledAt) {
   if (!_begun) return;
+  const uint64_t nowEpoch = status.timedRunId ? epochMillis() : 0;
   portENTER_CRITICAL(&_statusLock);
+  const uint64_t previousTimedEnd = status.timedRunId == _deviceStatus.timedRunId ? _deviceStatus.timedEndsAt : 0;
   _deviceStatus = status;
+  if (nowEpoch) _deviceStatus.timedEndsAt = previousTimedEnd ? previousTimedEnd : nowEpoch + status.remainingMs;
   _statusSampledAt = sampledAt;
   ++_statusRevision;
   portEXIT_CRITICAL(&_statusLock);
 }
 
 void FirebaseUploader::syncDeviceStatus() {
-  if (millis() - _statusAttemptedAt < _statusRetryMs) return;
   portENTER_CRITICAL(&_statusLock);
   const uint32_t revision = _statusRevision;
   const uint32_t sampledAt = _statusSampledAt;
   const DeviceStatus status = _deviceStatus;
   portEXIT_CRITICAL(&_statusLock);
   if (revision == _statusSentRevision) return;
+  if (status.phase == _statusAttemptedPhase && millis() - _statusAttemptedAt < _statusRetryMs) return;
   const uint32_t age = millis() - sampledAt;
   if (age > deviceStatusMaxAgeMs) return; // Latest-state telemetry never replays old snapshots.
 
@@ -828,12 +885,18 @@ void FirebaseUploader::syncDeviceStatus() {
     document["rotatingAtStop"] = status.rotatingAtStop;
     if (status.rpm >= 0) document["rpm"] = status.rpm;
   }
-  if (status.phase == DeviceStatus::Phase::Trial || status.phase == DeviceStatus::Phase::Resting) {
-    const uint32_t remainingMs = status.remainingSeconds * 1000;
-    document["remainingMs"] = age < remainingMs ? remainingMs - age : 0;
+  if (status.remainingMs > 0 || status.phase == DeviceStatus::Phase::Trial ||
+      status.phase == DeviceStatus::Phase::Resting || status.phase == DeviceStatus::Phase::Timed) {
+    document["remainingMs"] = age < status.remainingMs ? status.remainingMs - age : 0;
+  }
+  if (status.phase == DeviceStatus::Phase::Timed) {
+    document["timedRunId"] = status.timedRunId;
+    document["targetPwmPercent"] = status.targetPwmPercent;
+    if (status.timedEndsAt) document["timedEndsAt"] = status.timedEndsAt;
   }
   String body;
   serializeJson(document, body);
+  _statusAttemptedPhase = status.phase;
   const int code = httpRequest(*_dbClient, _host.c_str(), "PUT",
       "/deviceStatus/" + _deviceName + ".json?auth=" + _idToken + "&print=silent", body, nullptr);
   _statusAttemptedAt = millis();

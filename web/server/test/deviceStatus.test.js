@@ -27,9 +27,38 @@ test('status normalization preserves zero RPM and derives the countdown from the
   assert.equal(state.rpm, 0);
   assert.equal(state.pwmPercent, 0);
   assert.equal(normalizeDeviceStatus({ role: 'fan', phase: 'resting', updatedAt, remainingMs: 1800001 }).phaseEndsAt, null);
-  assert.equal(normalizeDeviceStatus({ role: 'fan', phase: 'manual', updatedAt, remainingMs: 1000 }).phaseEndsAt, null);
+  assert.equal(normalizeDeviceStatus({ role: 'fan', phase: 'manual', updatedAt }).phaseEndsAt, null);
+  const timed = normalizeDeviceStatus({
+    role: 'fan', phase: 'manual', updatedAt, remainingMs: 7 * 60000,
+    timedRunId: updatedAt - 1000, targetPwmPercent: 85, pwmPercent: 42,
+  });
+  assert.equal(timed.phase, 'timed');
+  assert.equal(timed.phaseEndsAt, updatedAt + 7 * 60000);
+  assert.equal(timed.timedRunId, updatedAt - 1000);
+  assert.equal(timed.targetPwmPercent, 85);
+  const deadline = updatedAt + 7 * 60000;
+  assert.equal(normalizeDeviceStatus({
+    role: 'fan', phase: 'manual', updatedAt: updatedAt + 5000, remainingMs: 7 * 60000,
+    timedRunId: timed.timedRunId, timedEndsAt: deadline, targetPwmPercent: 65,
+  }).phaseEndsAt, deadline);
   assert.equal(normalizeDeviceStatus({ role: 'fan', phase: 'unknown', updatedAt }), null);
   assert.equal(normalizeDeviceStatus(null), null);
+});
+
+test('a slowing fan exposes its planned stop time while a stopped fan waits for a sample', () => {
+  const raw = { role: 'fan', phase: 'waiting', updatedAt, pwmReady: true, pwmPercent: 54 };
+  const slowing = normalizeDeviceStatus({ ...raw, remainingMs: 900123 });
+  assert.equal(slowing.phase, 'slowing');
+  assert.equal(slowing.phaseEndsAt, updatedAt + 900123);
+  assert.equal(normalizeDeviceStatus(raw).phase, 'slowing');
+  assert.equal(normalizeDeviceStatus(raw).phaseEndsAt, null);
+  assert.equal(normalizeDeviceStatus({ ...raw, remainingMs: 1800001 }).phaseEndsAt, null);
+  const stopped = normalizeDeviceStatus({ ...raw, pwmPercent: 0 });
+  assert.equal(stopped.phase, 'waiting');
+  assert.equal(stopped.phaseEndsAt, null);
+  const scheduled = normalizeDeviceStatus({ ...raw, pwmPercent: 0, remainingMs: 1200000 });
+  assert.equal(scheduled.phase, 'waiting');
+  assert.equal(scheduled.phaseEndsAt, updatedAt + 1200000);
 });
 
 test('SSE sends only the selected device status, retains readings events and unsubscribes on disconnect', { timeout: 5000 }, async (t) => {
@@ -57,6 +86,10 @@ test('SSE sends only the selected device status, retains readings events and uns
   const raw = { role: 'fan', phase: 'trial', updatedAt, remainingMs: 42000, rpm: 1450 };
   publish(raw);
   assert.deepEqual((await events.next()).value, ['device-status', { device, snapshot: normalizeDeviceStatus(raw) }]);
+  publish({ ...raw, phase: 'waiting', pwmReady: true, pwmPercent: 54, remainingMs: 900123 });
+  const [, slowing] = (await events.next()).value;
+  assert.equal(slowing.snapshot.phase, 'slowing');
+  assert.equal(slowing.snapshot.phaseEndsAt, updatedAt + 900123);
   store.emit('reading', { device, fanRpm: 1450 });
   assert.deepEqual((await events.next()).value, ['reading', { device, fanRpm: 1450 }]);
   abort.abort();

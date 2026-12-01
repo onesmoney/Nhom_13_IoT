@@ -107,7 +107,7 @@ export default function DashboardPage() {
       )}
       {isFan && (
         <div className="grid gap-3" aria-label="Tốc độ quạt">
-          <FanStatus deviceStatus={deviceStatus} connected={connected} />
+          <FanStatus key={device} device={device} deviceStatus={deviceStatus} connected={connected} />
           {hasFanData && <FanSpeedChart points={points} from={from} to={to} loading={chartsLoading} />}
           {data && !hasFanData && !chartsLoading && !error && (
             <div className={infoAlert}>Không có dữ liệu tốc độ quạt trong khoảng đã chọn.</div>

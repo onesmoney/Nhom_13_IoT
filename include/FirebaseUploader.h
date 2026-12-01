@@ -33,6 +33,14 @@ public:
   void handleFan(int32_t rpm);
   DeviceSettings settings(bool *receivedThisBoot = nullptr);
   bool readRemoteDust(const char *source, uint16_t &pm25, uint32_t &sampleStamp);
+  struct FanRunNow {
+    uint64_t issuedAt;
+    uint64_t runId;
+    uint32_t dutyPercent;
+    uint32_t durationMinutes;
+    bool revoked;
+  };
+  bool takeFanRunNow(FanRunNow &command);
   void reportDeviceStatus(const DeviceStatus &status, uint32_t sampledAt);
 
   // Trang thai dang nhap, khong dam bao ket noi mang hay gui thanh cong.
@@ -73,6 +81,9 @@ private:
   const char *_location;
   DeviceSettings _settings;
   bool _receivedSettings = false;
+  bool _settingsPersistPending = false;
+  FanRunNow _pendingFanRunNow{};
+  uint64_t _lastFanRunNowAt = 0;
   struct RemoteDust {
     char source[18] = {};
     uint32_t timestamp = 0;
@@ -87,6 +98,7 @@ private:
   uint32_t _statusRevision = 0;
   uint32_t _statusSentRevision = 0;
   uint32_t _statusAttemptedAt = 0;
+  DeviceStatus::Phase _statusAttemptedPhase = DeviceStatus::Phase::Settings;
   uint32_t _statusRetryMs = 0;
   FirebaseDiagnostics::Interval _statusErrorLog;
   uint32_t _authenticatedAt = 0;

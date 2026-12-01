@@ -6,7 +6,12 @@ export const FAN_PM25_THRESHOLD = { min: 5, max: 250 };
 export const FAN_TRIAL_MINUTES = { min: 1, max: 60 };
 export const DEVICE_NAME_MAX_LENGTH = 60;
 export const SENSOR_SETTINGS_FIELDS = ['pushIntervalSeconds', 'rgbColor', 'lightThresholdLux'];
-export const FAN_AUTO_FIELDS = ['fanMode', 'fanDustSource', 'fanPm25Threshold', 'fanTrialMinutes'];
+export const FAN_SETTINGS_FIELDS = ['fanMode', 'fanDustSource', 'fanPm25Threshold', 'fanTrialMinutes', 'fanStartMode'];
+export const FAN_RUN_NOW_TTL_MS = 15000;
+export const FAN_RUN_NOW_DUTY = { min: 5, max: 100 };
+export const FAN_RUN_NOW_MINUTES = { min: 1, max: 60 };
+export const isRunNowDuty = (value) => Number.isInteger(value) && value >= FAN_RUN_NOW_DUTY.min && value <= FAN_RUN_NOW_DUTY.max;
+export const isRunNowDuration = (value) => Number.isInteger(value) && value >= FAN_RUN_NOW_MINUTES.min && value <= FAN_RUN_NOW_MINUTES.max;
 
 export const DEFAULT_DEVICE_SETTINGS = Object.freeze({
   pushIntervalSeconds: 5,
@@ -16,6 +21,7 @@ export const DEFAULT_DEVICE_SETTINGS = Object.freeze({
   role: 'sensor',
   fanDutyPercent: 0,
   fanMode: 'manual',
+  fanStartMode: 'gentle',
   fanDustSource: 'local',
   fanPm25Threshold: 35,
   fanTrialMinutes: 10,
@@ -37,6 +43,7 @@ export function deviceSettingsErrors(settings, { requireSensorSettings = true } 
     role = DEFAULT_DEVICE_SETTINGS.role,
     fanDutyPercent = DEFAULT_DEVICE_SETTINGS.fanDutyPercent,
     fanMode = DEFAULT_DEVICE_SETTINGS.fanMode,
+    fanStartMode = DEFAULT_DEVICE_SETTINGS.fanStartMode,
     fanDustSource = DEFAULT_DEVICE_SETTINGS.fanDustSource,
     fanPm25Threshold = DEFAULT_DEVICE_SETTINGS.fanPm25Threshold,
     fanTrialMinutes = DEFAULT_DEVICE_SETTINGS.fanTrialMinutes,
@@ -71,6 +78,9 @@ export function deviceSettingsErrors(settings, { requireSensorSettings = true } 
   }
   if (fanMode !== 'manual' && fanMode !== 'dust') {
     errors.fanMode = 'Chọn chế độ chỉnh tay hoặc tự động theo PM2.5.';
+  }
+  if (fanStartMode !== 'gentle' && fanStartMode !== 'fast') {
+    errors.fanStartMode = 'Chọn kiểu khởi động Từ từ hoặc Gấp.';
   }
   if (fanDustSource !== 'local' && !isDeviceMac(fanDustSource)) {
     errors.fanDustSource = 'Chọn nguồn đo PM2.5 hợp lệ.';

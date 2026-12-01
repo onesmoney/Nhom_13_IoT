@@ -19,6 +19,9 @@
         "sampleIntervalSeconds": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 3600" },
         "settingsCheckSeconds": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 5 && newData.val() <= 300" },
         "remainingMs": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 0 && newData.val() <= 3600000" },
+        "timedRunId": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 1700000000000" },
+        "timedEndsAt": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 1700000000000" },
+        "targetPwmPercent": { ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 5 && newData.val() <= 100" },
         "$other": { ".validate": false }
       }
     },
@@ -34,6 +37,23 @@
         ".read": "auth != null && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/)",
         "registered": {
           ".write": "auth != null && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) && newData.val() === true"
+        },
+        "fanRunNow": {
+          ".write": "auth != null && auth.uid === 'REPLACE_WITH_SERVER_UID' && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) && (!newData.exists() || (data.parent().child('registered').val() === true && data.parent().child('config/role').val() === 'fan' && data.parent().child('config/fanMode').val() === 'dust' && ((newData.child('runId').exists() && root.child('deviceStatus').child($mac).child('phase').val() === 'manual' && newData.child('runId').val() === root.child('deviceStatus').child($mac).child('timedRunId').val()) || (!newData.child('runId').exists() && (root.child('deviceStatus').child($mac).child('phase').val() === 'resting' || (root.child('deviceStatus').child($mac).child('phase').val() === 'waiting' && root.child('deviceStatus').child($mac).child('pwmPercent').val() === 0))))))",
+          ".validate": "newData.hasChildren(['issuedAt', 'dutyPercent']) && (newData.child('durationMinutes').exists() !== newData.child('runId').exists())",
+          "issuedAt": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() > now - 15000 && newData.val() <= now + 5000 && (!data.exists() || newData.val() >= data.val())"
+          },
+          "dutyPercent": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 5 && newData.val() <= 100"
+          },
+          "durationMinutes": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 1 && newData.val() <= 60"
+          },
+          "runId": {
+            ".validate": "newData.isNumber() && newData.val() % 1 === 0 && newData.val() >= 1700000000000"
+          },
+          "$other": { ".validate": false }
         },
         "config": {
           ".write": "auth != null && auth.uid === 'REPLACE_WITH_SERVER_UID' && $mac.matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/) && newData.exists()",
@@ -58,6 +78,9 @@
           },
           "fanMode": {
             ".validate": "newData.val() === 'manual' || newData.val() === 'dust'"
+          },
+          "fanStartMode": {
+            ".validate": "newData.val() === 'gentle' || newData.val() === 'fast'"
           },
           "fanDustSource": {
             ".validate": "newData.isString() && (newData.val() === 'local' || newData.val().matches(/^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/))"

@@ -59,8 +59,9 @@ function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSav
   const [savedRole, setSavedRole] = useState(settings.role ?? DEFAULT_DEVICE_SETTINGS.role);
   const [role, setRole] = useState(savedRole);
   const [fanDuty, setFanDuty] = useState(String(settings.role === 'fan' ? settings.fanDutyPercent : 0));
-  const [savedFanMode, setSavedFanMode] = useState(settings.fanMode ?? DEFAULT_DEVICE_SETTINGS.fanMode);
-  const [fanMode, setFanMode] = useState(savedFanMode);
+  const [fanMode, setFanMode] = useState(settings.fanMode ?? DEFAULT_DEVICE_SETTINGS.fanMode);
+  const [savedFanStartMode, setSavedFanStartMode] = useState(settings.fanStartMode ?? DEFAULT_DEVICE_SETTINGS.fanStartMode);
+  const [fanStartMode, setFanStartMode] = useState(savedFanStartMode);
   const [dustSource, setDustSource] = useState(settings.fanDustSource ?? DEFAULT_DEVICE_SETTINGS.fanDustSource);
   const [pm25Threshold, setPm25Threshold] = useState(String(settings.fanPm25Threshold ?? DEFAULT_DEVICE_SETTINGS.fanPm25Threshold));
   const [trialMinutes, setTrialMinutes] = useState(String(settings.fanTrialMinutes ?? DEFAULT_DEVICE_SETTINGS.fanTrialMinutes));
@@ -94,7 +95,8 @@ function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSav
     }),
     ...(editingCurrent && { role }),
     ...(editingCurrent && !showDustSettings && { fanDutyPercent: showFanSettings ? numberValue(fanDuty) : 0 }),
-    ...(showFanSettings && (showDustSettings || savedFanMode === 'dust') && { fanMode }),
+    ...(showFanSettings && { fanMode }),
+    ...(showFanSettings && fanStartMode !== savedFanStartMode && { fanStartMode }),
     ...(showDustSettings && {
       fanDustSource: dustSource,
       fanPm25Threshold: numberValue(pm25Threshold),
@@ -125,7 +127,9 @@ function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSav
       const savedName = values.displayName?.trim();
       if (editingCurrent) {
         setSavedRole(role);
-        if (showFanSettings) setSavedFanMode(fanMode);
+        if (showFanSettings) {
+          setSavedFanStartMode(fanStartMode);
+        }
         onDeviceSettingsSaved(device, { role, ...(savedName !== undefined && { displayName: savedName }) });
         setNameDraft(null);
       }
@@ -171,10 +175,14 @@ function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSav
             <label className={fieldClass}>
               <span id="settings-fan-mode-label">Chế độ tốc độ quạt</span>
               <select className={selectClass} name="fanMode" value={fanMode} aria-labelledby="settings-fan-mode-label"
+                aria-describedby={fanMode === 'manual' ? 'settings-fan-mode-hint' : undefined}
                 onChange={(event) => { setFanMode(event.target.value); setFeedback(null); }}>
                 <option value="manual">Chỉnh tay</option>
                 <option value="dust">Tự động theo PM2.5</option>
               </select>
+              {fanMode === 'manual' && <span id="settings-fan-mode-hint" className={muted}>
+                Khi ESP32 nhận cấu hình, chế độ Chỉnh tay sẽ kết thúc lượt Chạy ngay đang chạy.
+              </span>}
             </label>
           )}
           {showFanSettings && !showDustSettings && (
@@ -183,6 +191,21 @@ function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSav
               onBlur={() => markTouched('fanDutyPercent')}
               error={touched.fanDutyPercent && errors.fanDutyPercent}
               hint="0% để tắt. P14 Pro dừng ở mức dưới 5%." />
+          )}
+          {showFanSettings && (
+            <label className={fieldClass}>
+              <span>Kiểu khởi động quạt</span>
+              <select className={selectClass} name="fanStartMode" value={fanStartMode}
+                aria-describedby="settings-fan-start-hint"
+                onChange={(event) => { setFanStartMode(event.target.value); setFeedback(null); }}>
+                <option value="gentle">Từ từ</option>
+                <option value="fast">Gấp</option>
+              </select>
+              <span className={muted} id="settings-fan-start-hint">
+                {fanStartMode === 'gentle' ? 'Tăng dần từ tối đa 20% PWM lên mức cần chạy trong khoảng 8 giây.' :
+                  'Chuyển ngay đến mức PWM cần chạy khi quạt bắt đầu quay.'}
+              </span>
+            </label>
           )}
           {showDustSettings && (
             <>

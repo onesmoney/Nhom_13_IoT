@@ -1,6 +1,7 @@
 #include "OfflineQueue.h"
 #include "DhtSensor.h"
 #include "DustFanController.h"
+#include "FanStartup.h"
 #include <cassert>
 #include <iostream>
 #include <deque>
@@ -25,6 +26,94 @@ void frame(uint8_t integer, uint8_t decimal = 0, bool valid = true) {
   testMicros += 2000000;
 }
 int main() {
+  {
+    FanStartup startup;
+    const uint32_t start = UINT32_MAX - 250;
+    assert(startup.update(start, 100, true) == 20);
+    assert(startup.update(start + 4000, 100, true) == 60);
+    assert(startup.update(start + 7999, 100, true) == 99);
+    assert(startup.update(start + 8000, 100, true) == 100);
+    assert(startup.update(start + 9000, 0, true) == 0);
+    assert(startup.update(start + 9100, 15, true) == 15);
+    assert(startup.update(start + 9200, 0, true) == 0);
+    assert(startup.update(start + 9300, 100, false) == 100);
+    assert(startup.update(start + 9400, 0, true) == 0);
+    assert(startup.update(start + 9500, 30, true) == 20);
+    assert(startup.update(start + 13500, 30, true) == 25);
+  }
+  {
+    DustFanController fan;
+    const auto step = [&](uint32_t ms, uint16_t pm, bool fresh = true) {
+      return fan.update(ms, fresh, pm, ms, 35, 1);
+    };
+    assert(step(0, 12) == 0);
+    assert(step(5000, 200) > 0);
+    assert(step(65000, 100) == 0 && fan.state() == DustFanController::State::Resting);
+    assert(fan.restRemainingMs(65001) == DustFanController::RestMs - 1);
+    constexpr uint64_t runId = 1794531600000ULL;
+    fan.runNow(66000, 55, 2, runId);
+    assert(step(66000, 0, false) == 55 && fan.state() == DustFanController::State::Timed);
+    fan.runNow(67000, 100, 1, runId + 1);
+    assert(fan.timedRemainingMs(67000) == 119000);
+    assert(fan.trialRemainingSeconds(67000, 1) == 0);
+    fan.resetMeasurement();
+    fan.setTimedDuty(70000, runId + 1, 90);
+    assert(step(70000, 10) == 55);
+    fan.setTimedDuty(71000, runId, 70);
+    assert(fan.timedRunId() == runId && fan.timedRemainingMs(71000) == 115000);
+    assert(step(185999, 10) == 70 && fan.state() == DustFanController::State::Timed);
+    fan.setTimedDuty(186000, runId, 95);
+    assert(step(186000, 10) == 0 && fan.state() == DustFanController::State::Idle);
+  }
+  {
+    DustFanController fan;
+    constexpr uint64_t runId = 1794531600000ULL;
+    fan.runNow(1000, 75, 10, runId);
+    assert(fan.update(1000, false, 0, 0, 35, 10) == 75);
+    fan.cancelTimedRun();
+    fan.setTimedDuty(2000, runId, 85);
+    assert(fan.timedRunId() == 0 && fan.timedRemainingMs(2000) == 0);
+    assert(fan.update(2000, false, 0, 0, 35, 10) == 0);
+    assert(fan.waitRemainingMs(2000) == DustFanController::MissingSampleWaitMs);
+    fan.cancelTimedRun();
+    assert(fan.waitRemainingMs(3000) == DustFanController::MissingSampleWaitMs - 1000);
+    assert(fan.update(3000, true, 80, 1, 35, 10) > 0);
+    assert(fan.state() == DustFanController::State::Running);
+  }
+  {
+    DustFanController fan;
+    const uint32_t start = UINT32_MAX - 1000;
+    const auto missing = [&](uint32_t elapsed) {
+      return fan.update(start + elapsed, false, 0, 0, 35, 10);
+    };
+    assert(missing(0) == 0);
+    assert(fan.waitRemainingMs(start) == DustFanController::MissingSampleWaitMs);
+    const uint32_t scheduled = DustFanController::MissingSampleWaitMs;
+    assert(missing(scheduled - 1) == 0 && fan.waitRemainingMs(start + scheduled - 1) == 1);
+    assert(missing(scheduled) == 30 && fan.state() == DustFanController::State::Fallback);
+    assert(fan.fallbackRemainingMs(start + scheduled) == DustFanController::FallbackRunMs);
+    const uint32_t finished = scheduled + DustFanController::FallbackRunMs;
+    assert(missing(finished - 1) == 30);
+    assert(missing(finished) == 0 && fan.state() == DustFanController::State::Waiting);
+    assert(fan.waitRemainingMs(start + finished) == DustFanController::MissingSampleWaitMs);
+    fan.runNow(start + finished + 10000, 4, 1, 1794531600000ULL);
+    assert(missing(finished + 10000) == 0);
+    fan.runNow(start + finished + 10000, 75, 1, 1794531600000ULL);
+    assert(missing(finished + 10000) == 75 && fan.state() == DustFanController::State::Timed);
+    assert(fan.waitRemainingMs(start + finished + 10000) == 0);
+    assert(missing(finished + 69999) == 75);
+    assert(missing(finished + 70000) == 0 && fan.state() == DustFanController::State::Waiting);
+  }
+  {
+    DustFanController fan;
+    assert(fan.update(0, true, 80, 1, 35, 1) == 100);
+    assert(fan.update(60000, true, 80, 2, 35, 1) == 0);
+    const uint32_t scheduled = 60000 + DustFanController::RestMs;
+    assert(fan.update(scheduled - 1, false, 0, 0, 35, 1) == 0);
+    assert(fan.update(scheduled, false, 0, 0, 35, 1) == 30);
+    assert(fan.update(scheduled + 1000, true, 10, 3, 35, 1) == 0);
+    assert(fan.state() == DustFanController::State::Idle);
+  }
   {
     DustFanController fan;
     const auto step = [&](uint32_t ms, uint16_t pm, bool fresh = true) {
@@ -79,6 +168,7 @@ int main() {
     assert(missing(60000) == 96);
     assert(missing(15 * 60000) == 52);
     assert(missing(DustFanController::SignalLossRampMs - 1) == 5);
+    assert(fan.slowdownRemainingMs(outage + DustFanController::SignalLossRampMs - 1) == 1);
     assert(missing(DustFanController::SignalLossRampMs) == 0);
     assert(missing(DustFanController::SignalLossRampMs + 5000) == 0);
     assert(fan.state() == DustFanController::State::Waiting);

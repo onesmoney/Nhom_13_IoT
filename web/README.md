@@ -55,7 +55,19 @@ Trong **Chế độ tốc độ quạt**, **Chỉnh tay** đặt PWM từ 0 đ�
 
 Chọn PMS7003 gắn trên bo quạt hoặc một ESP32 đọc cảm biến đặt cùng phòng. Với nguồn là bo khác, đặt chu kỳ gửi của bo đó từ 30 giây trở xuống. Bo quạt đọc Firebase khoảng 10 giây một lần. Khi `sensorData` có `.indexOn` cho `deviceName`, bo lấy bản ghi mới nhất của nguồn. Khi thiếu chỉ mục, bo đọc tối đa 48 bản ghi trong khoảng thời gian gần nhất theo khóa và chọn bản ghi của nguồn đã cấu hình. Firebase Rules cần cho phép truy vấn tương ứng. Serial báo lỗi lần đầu, nhắc khoảng mỗi phút nếu lỗi kéo dài và báo khi đọc lại được PM2.5. [Tài liệu truy vấn Firebase REST](https://firebase.google.com/docs/database/rest/retrieve-data)
 
-Trong chế độ tự động, nếu quạt đang chạy khi mẫu PM2.5 hết hạn, firmware giảm dần PWM từ mức hiện tại xuống 5% rồi đặt 0% sau 30 phút thiếu dữ liệu. OLED hiển thị số phút còn lại. Khi có mẫu hợp lệ trở lại, quạt dùng mẫu mới để tiếp tục điều tốc tự động.
+Trong chế độ tự động, nếu quạt đang chạy khi mẫu PM2.5 hết hạn, firmware giảm dần PWM từ mức hiện tại xuống 5% rồi đặt 0% sau 30 phút thiếu dữ liệu. OLED hiển thị số phút còn lại. Thẻ **Trạng thái quạt** trên dashboard báo mất dữ liệu từ cảm biến bụi, giờ dự kiến tắt theo giờ Việt Nam và thời gian còn lại do ESP32 gửi. Khi có mẫu hợp lệ trở lại, quạt dùng mẫu mới để tiếp tục điều tốc tự động.
+
+Khi quạt nghỉ, thẻ **Trạng thái quạt** hiển thị giờ dự kiến chạy lại và thời gian còn lại. Hết giờ nghỉ, quạt chạy lại nếu PM2.5 vẫn đạt ngưỡng. Nếu chưa có mẫu, quạt chạy dự phòng 1 phút ở mức đích 30% PWM. Khi quạt đang dừng và chờ PM2.5, ESP32 đặt lịch chạy dự phòng sau 30 phút. Nếu dữ liệu vẫn thiếu sau mỗi lượt chạy dự phòng, ESP32 lên lịch lượt tiếp theo sau 30 phút. Khi nhận được mẫu hợp lệ, quạt quay về điều khiển theo PM2.5.
+
+Dùng **Chạy ngay** khi quạt đang nghỉ hoặc đang dừng chờ PM2.5. Bấm một lần để mở hộp thoại, chọn mức đích từ 5 đến 100% PWM và thời gian từ 1 đến 60 phút rồi bấm **Bắt đầu chạy**. Trình duyệt nhớ thông số của từng quạt sau khi máy chủ nhận lệnh. Bấm đúp để chạy theo thông số đã lưu. Nếu chưa lưu, bấm đúp vẫn mở hộp thoại. Thẻ trạng thái hiển thị giờ quạt quay về chế độ tự động. Quạt dùng kiểu khởi động đã lưu và giữ mức đích trong lượt chạy hẹn giờ, kể cả khi thiếu mẫu. ESP32 kiểm tra lệnh khoảng mỗi 2 giây và bỏ qua lệnh cũ hơn 15 giây.
+
+Trong khi **Đang chạy hẹn giờ**, bấm **Chỉnh tốc độ** để đổi PWM mục tiêu của lượt đó. Giờ quay về chế độ tự động vẫn giữ nguyên. Khi đã nạp firmware hỗ trợ, thẻ trạng thái hiển thị riêng PWM mục tiêu, PWM ESP32 đang điều khiển và RPM đo qua Tach. Các Firebase Rules hiện có cần cho phép các trường `timedRunId`, `timedEndsAt` và `targetPwmPercent` trong trạng thái thiết bị và dạng cập nhật `fanRunNow` trong mẫu Rules.
+
+Bấm **Hủy hẹn giờ** để kết thúc lượt hiện tại và quay về điều khiển theo PM2.5 ngay khi ESP32 nhận lệnh.
+
+Khi lưu **Chỉnh tay**, máy chủ xóa lệnh hẹn giờ còn chờ trong cùng lần cập nhật cấu hình. ESP32 hủy lượt hẹn giờ đang chạy ngay sau khi nhận cấu hình và dùng mức PWM đã lưu cho chế độ Chỉnh tay.
+
+Trong **Cấu hình → Kiểu khởi động quạt**, **Từ từ** bắt đầu ở tối đa 20% PWM và tăng dần đến mức đích trong 8 giây. **Gấp** chuyển ngay đến mức PWM đích. Mặc định là **Từ từ**. Trên bản triển khai hiện có, ghép các mục `fanRunNow` và `config/fanStartMode` từ mẫu [Firebase Rules](firebase-device-settings.rules.example.json) vào nhánh thiết bị trước khi gửi lệnh hoặc lưu tùy chọn.
 
 Serial in dòng `[STATUS]` mỗi phút với giờ địa phương, trạng thái Wi-Fi và trạng thái xác thực Firebase. Trên bo quạt, dòng này hiển thị PWM, RPM, PM2.5 và số phút giây còn lại để đánh giá lần chạy thử hoặc thử lại sau khi nghỉ. Trong lúc chạy thử, PWM được tính theo mẫu PM2.5 mới. Bo xét mẫu khoảng mỗi 5 giây với PMS7003 gắn trực tiếp hoặc khoảng 10 giây khi đọc từ Firebase.
 

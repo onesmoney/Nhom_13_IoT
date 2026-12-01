@@ -1,4 +1,5 @@
 import { addDays, weekStart, selectedDates, todayVN, RANGE_MS } from '../../../../shared/time.mjs';
+import { isDeviceMac, isRunNowDuty, isRunNowDuration } from '../../../../shared/deviceSettings.mjs';
 
 export const FILTERS_KEY = 'nhom13.filters';
 
@@ -38,5 +39,23 @@ export function saveFilters(period, device, storage) {
   try {
     (storage ?? window.localStorage).setItem(FILTERS_KEY, JSON.stringify({ period: validatePeriod(period), device: validateDevice(device) }));
   } catch { /* Filtering still works when storage is unavailable/full. */ }
+}
+
+export function readFanRunOptions(device, storage) {
+  if (!isDeviceMac(device)) return null;
+  try {
+    const value = JSON.parse((storage ?? window.localStorage).getItem(`nhom13.fanRunNow.${device}`));
+    if (isRunNowDuty(value?.dutyPercent) && isRunNowDuration(value?.durationMinutes)) {
+      return { dutyPercent: value.dutyPercent, durationMinutes: value.durationMinutes };
+    }
+  } catch { /* Missing or blocked storage leaves the dialog available. */ }
+  return null;
+}
+
+export function saveFanRunOptions(device, options, storage) {
+  if (!isDeviceMac(device)) return;
+  try {
+    (storage ?? window.localStorage).setItem(`nhom13.fanRunNow.${device}`, JSON.stringify(options));
+  } catch { /* Running the fan does not require browser storage. */ }
 }
 

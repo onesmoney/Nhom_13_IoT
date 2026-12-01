@@ -5,6 +5,7 @@
 struct DeviceSettings {
   enum class Role : uint32_t { Sensor, Fan };
   enum class FanMode : uint32_t { Manual, Dust };
+  enum class FanStartMode : uint32_t { Gentle, Fast };
 
   static constexpr uint32_t Rainbow = UINT32_MAX;
   static constexpr uint32_t MinPushIntervalSeconds = 1;
@@ -23,6 +24,9 @@ struct DeviceSettings {
   uint32_t fanPm25Threshold = 35;
   uint32_t fanTrialMinutes = 10;
   char fanDustSource[18] = {}; // Empty means local PMS7003; otherwise an ESP32 MAC.
+  FanStartMode fanStartMode = FanStartMode::Gentle;
+
+  bool usesDustControl() const { return role == Role::Fan && fanMode == FanMode::Dust; }
 
   static bool isDustSourceMac(const char *value) {
     if (!value || strnlen(value, 18) != 17) return false;
@@ -47,6 +51,7 @@ struct DeviceSettings {
         lightThresholdLux <= MaxLightThresholdLux &&
         (role == Role::Sensor || role == Role::Fan) &&
         fanDutyPercent <= 100 && (fanMode == FanMode::Manual || fanMode == FanMode::Dust) &&
+        (fanStartMode == FanStartMode::Gentle || fanStartMode == FanStartMode::Fast) &&
         fanPm25Threshold >= 5 && fanPm25Threshold <= 250 && fanTrialMinutes >= 1 && fanTrialMinutes <= 60 &&
         (!fanDustSource[0] || isDustSourceMac(fanDustSource));
   }
@@ -55,6 +60,7 @@ struct DeviceSettings {
     return pushIntervalSeconds == other.pushIntervalSeconds &&
         settingsCheckIntervalSeconds == other.settingsCheckIntervalSeconds &&
         rgbColor == other.rgbColor && lightThresholdLux == other.lightThresholdLux &&
-        role == other.role && fanDutyPercent == other.fanDutyPercent && fanMode == other.fanMode && sameDustControl(other);
+        role == other.role && fanDutyPercent == other.fanDutyPercent && fanMode == other.fanMode &&
+        fanStartMode == other.fanStartMode && sameDustControl(other);
   }
 };
