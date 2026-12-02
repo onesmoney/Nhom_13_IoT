@@ -3,10 +3,13 @@ import { Fan, Moon, RefreshCw, Settings, Sun } from 'lucide-react';
 import { ClimateChart, DustChart, FanSpeedChart, LightChart } from './components/Charts.jsx';
 import StatCards from './components/StatCards.jsx';
 import DeviceSettings from './components/DeviceSettings.jsx';
+import DeviceSettingsPassword from './components/DeviceSettingsPassword.jsx';
 import FanStatus from './components/FanStatus.jsx';
 import { ConnectionState, DeviceState, statusPill } from './components/StatusBar.jsx';
 import TimePicker from './components/TimePicker.jsx';
 import { useDashboard } from './hooks/useDashboard.js';
+import { useDeviceSettingsAccess } from './hooks/useDeviceSettingsAccess.js';
+import { checkDeviceSettingsAccess } from './api.js';
 
 const muted = 'text-[13px] text-[#5b6575] dark:text-[#b6c2d2]';
 const control = 'inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#9ca3af] bg-white px-2.5 py-1.5 text-[13px] text-[#111827] hover:bg-[#f3f4f6] focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[#2563eb] dark:border-[#64748b] dark:bg-[#1e293b] dark:text-[#f1f5f9] dark:hover:bg-[#0f172a] dark:focus-visible:outline-[#93c5fd]';
@@ -21,8 +24,24 @@ export default function DashboardPage() {
     status, connected, deviceStatus, cachedDataNotice, points, from, to, statReading, liveLatest,
   } = useDashboard();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [checkingSettingsAccess, setCheckingSettingsAccess] = useState(false);
+  const [settingsAccessError, setSettingsAccessError] = useState('');
+  const { withDeviceSettingsAccess, passwordPrompt, confirmPassword, dismissPassword } = useDeviceSettingsAccess();
   const refreshBusy = chartsLoading || refreshing;
   const hasFanData = isFan && points.some((point) => Number.isFinite(point.fanRpm));
+
+  async function openSettings() {
+    setCheckingSettingsAccess(true);
+    setSettingsAccessError('');
+    try {
+      await withDeviceSettingsAccess(checkDeviceSettingsAccess);
+      setSettingsOpen(true);
+    } catch (failure) {
+      if (failure.code !== 'DEVICE_SETTINGS_PASSWORD_CANCELLED') setSettingsAccessError(failure.message);
+    } finally {
+      setCheckingSettingsAccess(false);
+    }
+  }
 
   return (
     <div className="mx-auto flex max-w-[1400px] flex-col gap-4 px-6 pt-5 pb-10 max-[600px]:px-3 max-[600px]:pt-4 max-[600px]:pb-7">
@@ -65,7 +84,8 @@ export default function DashboardPage() {
           </select>
         </label>
         <button type="button" className={`${control} h-10`} aria-haspopup="dialog"
-          aria-controls={settingsOpen ? 'device-settings' : undefined} onClick={() => setSettingsOpen(true)}>
+          aria-controls={passwordPrompt ? 'device-settings-password' : settingsOpen ? 'device-settings' : undefined}
+          aria-busy={checkingSettingsAccess} disabled={checkingSettingsAccess} onClick={openSettings}>
           <Settings size={16} aria-hidden="true" />
           Cấu hình
         </button>
@@ -86,7 +106,10 @@ export default function DashboardPage() {
       </div>
 
       {settingsOpen && <DeviceSettings defaultDevice={device} deviceNames={deviceNames}
-        onDeviceSettingsSaved={onDeviceSettingsSaved} onClose={() => setSettingsOpen(false)} />}
+        onDeviceSettingsSaved={onDeviceSettingsSaved} withDeviceSettingsAccess={withDeviceSettingsAccess}
+        onClose={() => setSettingsOpen(false)} />}
+      {passwordPrompt && <DeviceSettingsPassword onConfirm={confirmPassword} onClose={dismissPassword} />}
+      {settingsAccessError && <div className={errorAlert} role="alert">{settingsAccessError}</div>}
 
       {status?.firebase === 'error' && (
         <div className={errorAlert}>
@@ -107,7 +130,8 @@ export default function DashboardPage() {
       )}
       {isFan && (
         <div className="grid gap-3" aria-label="Tốc độ quạt">
-          <FanStatus key={device} device={device} deviceStatus={deviceStatus} connected={connected} />
+          <FanStatus key={device} device={device} deviceStatus={deviceStatus} connected={connected}
+            withDeviceSettingsAccess={withDeviceSettingsAccess} />
           {hasFanData && <FanSpeedChart points={points} from={from} to={to} loading={chartsLoading} />}
           {data && !hasFanData && !chartsLoading && !error && (
             <div className={infoAlert}>Không có dữ liệu tốc độ quạt trong khoảng đã chọn.</div>

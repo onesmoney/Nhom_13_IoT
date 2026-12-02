@@ -13,29 +13,54 @@ export function fetchDeviceSettings(device, signal) {
   return fetchJson(`/api/device-settings?${query}`, signal);
 }
 
-export async function runFanNow(device, settings) {
+function passwordHeaders(password) {
+  if (!password) return {};
+  if (window.location.protocol !== 'https:') {
+    throw new Error('Hãy mở trang bằng HTTPS để dùng mật khẩu quản trị.');
+  }
+  return { 'X-Device-Settings-Password': encodeURIComponent(password) };
+}
+
+export async function checkDeviceSettingsAccess(password) {
+  const headers = passwordHeaders(password);
+  const res = await fetch('/api/device-settings/access', {
+    method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(10000),
+  }).catch(() => { throw new Error('Không xác thực được. Hãy kiểm tra kết nối rồi thử lại.'); });
+  if (res.status === 204) return;
+  const body = await res.json().catch(() => null);
+  throw Object.assign(new Error(body?.error || 'Máy chủ chưa thể xác thực quyền cấu hình.'), { code: body?.code });
+}
+
+export async function runFanNow(device, settings, password) {
   const signal = AbortSignal.timeout(22000);
+  const headers = { 'Content-Type': 'application/json', ...passwordHeaders(password) };
   const res = await fetch(`/api/device-settings/${encodeURIComponent(device)}/run-now`, {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings), signal,
+    method: 'PUT', headers, body: JSON.stringify(settings), signal, redirect: password ? 'error' : 'follow',
   })
     .catch(() => { throw new Error('Máy chủ chưa xác nhận lệnh. Hãy kiểm tra trạng thái quạt.'); });
   const body = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(body?.error || (settings.cancel ? 'Không gửi được lệnh hủy hẹn giờ.' : 'Không gửi được lệnh chạy quạt.'));
+  if (!res.ok) {
+    throw Object.assign(new Error(body?.error || (settings.cancel ? 'Không gửi được lệnh hủy hẹn giờ.' : 'Không gửi được lệnh chạy quạt.')), {
+      code: body?.code,
+    });
+  }
   if (!Number.isSafeInteger(body?.issuedAt) || !Number.isSafeInteger(body?.expiresAt)) {
     throw new Error('Máy chủ chưa xác nhận lệnh. Hãy kiểm tra trạng thái quạt.');
   }
   return body;
 }
 
-export async function saveDeviceSettings(device, change) {
+export async function saveDeviceSettings(device, change, password) {
   const signal = AbortSignal.timeout(25000);
+  const headers = { 'Content-Type': 'application/json', ...passwordHeaders(password) };
   let response, body;
   try {
     response = await fetch(`/api/device-settings/${encodeURIComponent(device)}`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(change),
       signal,
+      redirect: password ? 'error' : 'follow',
     });
     body = await response.json();
   } catch (error) {
@@ -69,7 +94,10 @@ export async function saveDeviceSettings(device, change) {
     message = [structured, detail].filter(Boolean).join(' ');
   }
   const error = new Error(message);
-  if (!response.redirected) error.requestId = response.headers.get('X-Request-Id');
+  if (!response.redirected) {
+    error.requestId = response.headers.get('X-Request-Id');
+    error.code = body?.code;
+  }
   throw error;
 }
 

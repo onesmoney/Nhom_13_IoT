@@ -163,7 +163,7 @@ function RunNowDialog({ options, canRun, sending, error, onStart, onClose }) {
   );
 }
 
-export default function FanStatus({ device, deviceStatus, connected }) {
+export default function FanStatus({ device, deviceStatus, connected, withDeviceSettingsAccess }) {
   const now = useNow(1000);
   const [request, setRequest] = useState(null);
   const [dialogOptions, setDialogOptions] = useState(null);
@@ -224,7 +224,7 @@ export default function FanStatus({ device, deviceStatus, connected }) {
     sending.current = true;
     setRequest({ ...options, sending: true });
     try {
-      const result = await runFanNow(device, options);
+      const result = await withDeviceSettingsAccess((password) => runFanNow(device, options, password));
       if (!options.runId) {
         saveFanRunOptions(device, options);
         setLastRun(options);
@@ -232,7 +232,7 @@ export default function FanStatus({ device, deviceStatus, connected }) {
       setRequest({ ...options, ...result });
       return true;
     } catch (error) {
-      setRequest({ error: error.message });
+      setRequest(error.code === 'DEVICE_SETTINGS_PASSWORD_CANCELLED' ? null : { error: error.message });
       return false;
     } finally {
       sending.current = false;

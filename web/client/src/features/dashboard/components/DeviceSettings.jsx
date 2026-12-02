@@ -53,7 +53,7 @@ function SaveErrorNotice({ feedback, onDismiss }) {
   );
 }
 
-function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSaving }) {
+function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, withDeviceSettingsAccess, saving, setSaving }) {
   const { device, devices, settings } = data;
   const [nameDraft, setNameDraft] = useState(null);
   const [savedRole, setSavedRole] = useState(settings.role ?? DEFAULT_DEVICE_SETTINGS.role);
@@ -123,7 +123,8 @@ function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSav
     }
     setSaving(true);
     try {
-      const { appliedDevices } = await saveDeviceSettings(device, { scope, targetDevice, settings: values });
+      const { appliedDevices } = await withDeviceSettingsAccess((password) =>
+        saveDeviceSettings(device, { scope, targetDevice, settings: values }, password));
       const savedName = values.displayName?.trim();
       if (editingCurrent) {
         setSavedRole(role);
@@ -138,7 +139,9 @@ function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSav
       const destination = appliedDevices.length === 1 ? (destinationName || destinationId) : `${appliedDevices.length} thiết bị`;
       setFeedback({ message: `Đã lưu cấu hình cho ${destination}. ESP32 sẽ cập nhật khi kết nối Firebase.` });
     } catch (error) {
-      setFeedback({ error: true, message: error.message, requestId: error.requestId });
+      if (error.code !== 'DEVICE_SETTINGS_PASSWORD_CANCELLED') {
+        setFeedback({ error: true, message: error.message, requestId: error.requestId });
+      }
     } finally {
       setSaving(false);
     }
@@ -308,7 +311,7 @@ function SettingsForm({ data, deviceNames, onDeviceSettingsSaved, saving, setSav
   );
 }
 
-export default function DeviceSettings({ defaultDevice, deviceNames, onDeviceSettingsSaved, onClose }) {
+export default function DeviceSettings({ defaultDevice, deviceNames, onDeviceSettingsSaved, withDeviceSettingsAccess, onClose }) {
   const dialog = useRef(null);
   const [saving, setSaving] = useState(false);
   const [target, setTarget] = useState(isDeviceMac(defaultDevice) ? defaultDevice : '');
@@ -371,7 +374,8 @@ export default function DeviceSettings({ defaultDevice, deviceNames, onDeviceSet
         )}
         {!loading && !error && data && (data.device
           ? <SettingsForm key={data.device} data={data} deviceNames={deviceNames}
-            onDeviceSettingsSaved={onDeviceSettingsSaved} saving={saving} setSaving={setSaving} />
+            onDeviceSettingsSaved={onDeviceSettingsSaved} withDeviceSettingsAccess={withDeviceSettingsAccess}
+            saving={saving} setSaving={setSaving} />
           : <p className={muted}>Chưa có thiết bị ESP32 được ghi nhận.</p>)}
       </div>
     </dialog>

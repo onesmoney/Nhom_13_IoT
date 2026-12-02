@@ -43,6 +43,7 @@ export const config = {
   port: Number(process.env.PORT) || 4000,
   debugApiToken: process.env.DEBUG_API_TOKEN || '',
   deviceSettingsProxyToken: process.env.DEVICE_SETTINGS_PROXY_TOKEN || '',
+  deviceSettingsPassword: process.env.DEVICE_SETTINGS_PASSWORD || '',
   firebase: {
     apiKey: required('FIREBASE_API_KEY'),
     databaseURL: required('FIREBASE_DATABASE_URL'),

@@ -1,19 +1,19 @@
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import {
   DEFAULT_DEVICE_SETTINGS, FAN_RUN_NOW_TTL_MS, FAN_SETTINGS_FIELDS, SENSOR_SETTINGS_FIELDS,
   deviceSettingsErrors, isDeviceDisplayName, isDeviceMac, isRunNowDuty, isRunNowDuration,
 } from '../../../../shared/deviceSettings.mjs';
 import { normalizeDeviceStatus } from '../../domain/deviceStatus.js';
-import { digest, isLoopback } from '../access.js';
+import { deviceSettingsAccess } from '../deviceSettingsAccess.js';
 
 function requestError(status, message) {
   return Object.assign(new Error(message), { status });
 }
 
-export function registerDeviceSettingsRoutes(app, { store, deviceSettings, proxyToken }) {
+export function registerDeviceSettingsRoutes(app, { store, deviceSettings, proxyToken, password }) {
   const router = express.Router();
-  const expectedToken = proxyToken ? digest(proxyToken) : null;
+  const authorizeWrite = deviceSettingsAccess({ proxyToken, password });
   router.use((req, res, next) => {
     res.set('Cache-Control', 'no-store');
     if (req.method === 'PUT') res.set('X-Request-Id', randomUUID());
@@ -65,13 +65,7 @@ export function registerDeviceSettingsRoutes(app, { store, deviceSettings, proxy
     });
   });
 
-  function authorizeWrite(req, res, next) {
-    const host = req.hostname?.toLowerCase().replace(/^\[|\]$/g, '');
-    if (isLoopback(req.socket.remoteAddress) && (host === 'localhost' || isLoopback(host))) return next();
-    const token = req.get('X-Device-Settings-Token');
-    if (expectedToken && token && timingSafeEqual(expectedToken, digest(token))) return next();
-    return res.status(403).json({ error: 'Hãy mở trang bằng localhost hoặc qua cổng quản trị để điều khiển thiết bị.' });
-  }
+  router.post('/access', authorizeWrite, (_req, res) => res.status(204).end());
 
   router.put('/:device/run-now', authorizeWrite, express.json({ limit: '1kb' }), async (req, res) => {
     const { device } = req.params;

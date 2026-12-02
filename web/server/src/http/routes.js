@@ -7,7 +7,9 @@ export function registerRoutes(app, { store, config, debugCounts, deviceSettings
   app.get('/api/status', (_req, res) => res.json(store.status()));
   app.get('/api/debug/counts', debugCountsHandler(debugCounts, { token: config.debugApiToken }));
   app.get('/api/devices', devicesHandler(store));
-  if (deviceSettings) registerDeviceSettingsRoutes(app, { store, deviceSettings, proxyToken: config.deviceSettingsProxyToken });
+  if (deviceSettings) registerDeviceSettingsRoutes(app, {
+    store, deviceSettings, proxyToken: config.deviceSettingsProxyToken, password: config.deviceSettingsPassword,
+  });
   app.get('/api/readings', readingsHandler(store));
   app.get('/api/availability', availabilityHandler(store));
   app.get('/api/stream', streamHandler(store, watchDeviceStatus));

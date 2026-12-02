@@ -100,7 +100,9 @@ Mẫu đo trực tiếp có thêm `pushIntervalSeconds` để dashboard tính kh
 
 Ở chế độ quạt, ESP32 gửi RPM đo qua chân Tach lên `/sensorData/<pushId>/fanRpm` mỗi 5 giây khi có số đo hợp lệ. Mẫu RPM cũng được lưu để gửi bù khi mất mạng. Dashboard hiện biểu đồ **Tốc độ quạt** nếu khoảng thời gian đã chọn có mẫu RPM. Nếu Firebase Rules đang kiểm tra cấu trúc mẫu, cho phép `fanRpm` là số không âm ở `sensorData` và `sensorData5m`. Mẫu quạt từ ESP32 có `fanRpm` thay cho `sensors`, còn mẫu gộp có thể chứa cả hai khi ESP32 đổi vai trò trong cùng khoảng 5 phút. Nếu rules của nhánh gộp liệt kê các chỉ số, thêm `aggregation/metrics/fanRpm`.
 
-Truy cập dashboard bằng localhost để ghi cấu hình. Với truy cập từ xa, cấu hình proxy xác thực người quản trị và gắn header `X-Device-Settings-Token` từ một secret khớp với `DEVICE_SETTINGS_PROXY_TOKEN` của server. Proxy cần ghi đè header do client gửi và giữ cổng backend trong mạng nội bộ.
+Để cấu hình qua tên miền, đặt `DEVICE_SETTINGS_PASSWORD` trong `web/server/.env` trên máy chủ rồi khởi động lại ứng dụng. Khi mở **Cấu hình** lần đầu trên HTTPS, nhập mật khẩu quản trị. Sau khi xác thực, trình duyệt ghi nhớ mật khẩu trong `localStorage` của tên miền. Khi đổi mật khẩu trên máy chủ, trình duyệt sẽ yêu cầu nhập mật khẩu mới. Có thể xóa dữ liệu trang trong trình duyệt để bỏ mật khẩu đã lưu.
+
+Proxy HTTPS cần kết nối tới backend qua loopback và ghi đè `X-Forwarded-Proto` bằng `$scheme`, `X-Real-IP` bằng địa chỉ client do proxy xác định. Trên localhost, dashboard có thể ghi cấu hình trực tiếp. Proxy có xác thực riêng vẫn có thể gắn header `X-Device-Settings-Token` khớp với `DEVICE_SETTINGS_PROXY_TOKEN` của server. Đặt các giá trị này ở máy chủ và giữ cổng backend trong mạng nội bộ.
 
 ## Sử dụng
 

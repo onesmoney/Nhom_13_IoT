@@ -18,7 +18,7 @@ const configPatch = (device, settings) => Object.fromEntries(
   Object.entries(settings).map(([field, value]) => [`${device}/config/${field}`, value]),
 );
 
-async function fixture(t) {
+async function fixture(t, { password } = {}) {
   const records = { [offline]: { registered: true } };
   const names = {};
   const statuses = {};
@@ -97,11 +97,30 @@ async function fixture(t) {
     },
   });
   const store = { devices: () => [{ device: first, location: 'Lab IoT' }, { device: second }, { device: 'Legacy' }] };
-  const app = createApp({ store, deviceSettings: repository, clientDist: null, config: { deviceSettingsProxyToken: 'test-proxy' } });
+  const app = createApp({
+    store, deviceSettings: repository, clientDist: null,
+    config: { deviceSettingsProxyToken: 'test-proxy', deviceSettingsPassword: password },
+  });
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => server.close());
   const url = `http://127.0.0.1:${server.address().port}/api/device-settings`;
+  function send(path, method, body, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const req = request(`${url}/${path}`, {
+        method, headers: { 'Content-Type': 'application/json', ...headers },
+      }, (response) => {
+        const chunks = [];
+        response.on('data', (chunk) => chunks.push(chunk));
+        response.on('error', reject);
+        response.on('end', () => resolve(new Response(chunks.length ? Buffer.concat(chunks) : null, {
+          status: response.statusCode, headers: response.headers,
+        })));
+      });
+      req.on('error', reject);
+      req.end(body === undefined ? undefined : JSON.stringify(body));
+    });
+  }
   return {
     records, statuses, writes,
     raceTimedWrite: (callback) => { beforeTimedWrite = callback; },
@@ -110,26 +129,52 @@ async function fixture(t) {
     read: async (device) => (await fetch(`${url}?device=${encodeURIComponent(device)}`)).json(),
     readNames: async () => (await fetch(`${url}/names`)).json(),
     readDevices: async () => (await fetch(`${url}/devices`)).json(),
-    runNow: (device, values = { dutyPercent: 42, durationMinutes: 7 }) =>
-      fetch(`${url}/${encodeURIComponent(device)}/run-now`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values),
-      }),
-    write: (body, { device = first, headers = {} } = {}) => new Promise((resolve, reject) => {
-      const req = request(`${url}/${encodeURIComponent(device)}`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers },
-      }, (response) => {
-        const chunks = [];
-        response.on('data', (chunk) => chunks.push(chunk));
-        response.on('error', reject);
-        response.on('end', () => resolve(new Response(Buffer.concat(chunks), {
-          status: response.statusCode, headers: response.headers,
-        })));
-      });
-      req.on('error', reject);
-      req.end(JSON.stringify(body));
-    }),
+    access: (headers) => send('access', 'POST', undefined, headers),
+    runNow: (device, values = { dutyPercent: 42, durationMinutes: 7 }, headers) =>
+      send(`${encodeURIComponent(device)}/run-now`, 'PUT', values, headers),
+    write: (body, { device = first, headers } = {}) => send(encodeURIComponent(device), 'PUT', body, headers),
   };
 }
+
+test('the HTTPS dashboard requires the password for both settings and fan commands', async (t) => {
+  const password = 'Mật khẩu #1?';
+  const { access, write, runNow, writes } = await fixture(t, { password });
+  const https = { Host: 'public.example', 'X-Forwarded-Proto': 'https', 'X-Real-IP': '192.0.2.8' };
+  const authorized = { ...https, 'X-Device-Settings-Password': encodeURIComponent(password) };
+  const change = { scope: 'current', settings: config };
+
+  const missing = await access(https);
+  assert.equal(missing.status, 401);
+  assert.equal((await missing.json()).code, 'DEVICE_SETTINGS_PASSWORD_REQUIRED');
+  assert.equal((await write(change, { headers: https })).status, 401);
+  assert.equal((await runNow(first, undefined, https)).status, 401);
+  assert.equal((await access({ ...authorized, 'X-Device-Settings-Password': 'wrong' })).status, 401);
+  assert.equal((await access({ ...authorized, 'X-Forwarded-Proto': 'http' })).status, 403);
+  assert.deepEqual(writes, []);
+
+  const verified = await access(authorized);
+  assert.equal(verified.status, 204);
+  assert.equal(verified.headers.get('cache-control'), 'no-store');
+  assert.equal((await write(change, { headers: authorized })).status, 200);
+  assert.deepEqual(writes, [configPatch(first, config)]);
+  assert.equal((await runNow(first, undefined, authorized)).status, 409);
+  assert.equal((await access()).status, 204);
+  assert.equal((await access({ Host: 'public.example', 'X-Device-Settings-Token': 'test-proxy' })).status, 204);
+});
+
+test('repeated wrong passwords trigger a per-client cooldown', async (t) => {
+  const { access } = await fixture(t, { password: 'valid-test-password' });
+  const headers = { Host: 'public.example', 'X-Forwarded-Proto': 'https', 'X-Real-IP': '192.0.2.8' };
+  for (let index = 0; index < 8; index++) {
+    assert.equal((await access({ ...headers, 'X-Device-Settings-Password': 'wrong' })).status, 401);
+  }
+  const rejected = await access({ ...headers, 'X-Device-Settings-Password': 'wrong' });
+  assert.equal(rejected.status, 429);
+  assert.ok(Number(rejected.headers.get('retry-after')) > 0);
+  assert.equal((await access({
+    ...headers, 'X-Real-IP': '192.0.2.9', 'X-Device-Settings-Password': 'valid-test-password',
+  })).status, 204);
+});
 
 test('run now queues a short-lived command for an online fan resting or waiting for a sample', async (t) => {
   const { records, statuses, runNow, writes, write } = await fixture(t);
